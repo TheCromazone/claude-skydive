@@ -1,0 +1,10 @@
+.build/
+dist/
+*.xcodeproj
+.DS_Store
+.env
+*.p12
+*.key
+# Local research notes are not part of the project
+research_notes/
+reports/

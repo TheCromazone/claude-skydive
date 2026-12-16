@@ -1,0 +1,111 @@
+import AppKit
+import ScreenCaptureKit
+import SkydiveCore
+import SkydiveMac
+import SwiftUI
+
+/// Command line helpers for building and testing. None of them touch other apps or the network.
+///   --icon <folder>        write the icon files
+///   --pictures <folder>    photograph the app's own windows in each state
+///   --hear <audio file>    run a recording through speech recognition and print what was heard
+enum QA {
+    @MainActor static func run(_ args: [String]) -> Bool {
+        guard args.count == 3 else { return false }
+        let out = URL(fileURLWithPath: args[2])
+        switch args[1] {
+        case "--icon":
+            for (name, px) in [("16x16", 16), ("16x16@2x", 32), ("32x32", 32), ("32x32@2x", 64), ("128x128", 128), ("128x128@2x", 256),
+                               ("256x256", 256), ("256x256@2x", 512), ("512x512", 512), ("512x512@2x", 1024)] {
+                try? Logo.png(px)?.write(to: out.appendingPathComponent("icon_\(name).png"))
+            }
+            return true
+        case "--pictures": start { await pictures(out) }; return true
+        case "--hear":
+            start {
+                let began = ContinuousClock.now
+                let ears = Ears(locale: Locale(identifier: "en-US")) { e in
+                    switch e {
+                    case .hearing(let t): print(String(format: "%.2fs  … %@", (ContinuousClock.now - began).seconds, t))
+                    case .heard(let t): print(String(format: "%.2fs  HEARD: %@", (ContinuousClock.now - began).seconds, t))
+                    case .failed(let m): print("FAILED: \(m)")
+                    default: break
+                    }
+                }
+                do { try await ears.transcribe(file: out) } catch { print("FAILED: \((error as? ActionError)?.message ?? "\(error)")") }
+                ears.stop()
+            }
+            return true
+        default: return false
+        }
+    }
+
+    @MainActor private static func start(_ work: @escaping @MainActor () async -> Void) {
+        setvbuf(stdout, nil, _IOLBF, 0)
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        Task { await work(); exit(0) }
+        app.run()
+    }
+
+    @MainActor private static func pictures(_ folder: URL) async {
+        let m = AppModel(live: false, prefs: Prefs())
+        func shoot(_ name: String, _ w: NSWindow) async {
+            w.orderFrontRegardless()
+            try? await Task.sleep(for: .milliseconds(900))
+            // An app may photograph its own windows without Screen Recording permission.
+            do {
+                let content = try await SCShareableContent.currentProcess
+                guard let s = content.windows.first(where: { $0.windowID == CGWindowID(w.windowNumber) }) else { return print("\(name): window not found") }
+                let c = SCStreamConfiguration()
+                c.width = Int(s.frame.width * 2); c.height = Int(s.frame.height * 2)
+                c.showsCursor = false
+                let i = try await SCScreenshotManager.captureImage(contentFilter: SCContentFilter(desktopIndependentWindow: s), configuration: c)
+                try NSBitmapImageRep(cgImage: i).representation(using: .png, properties: [:])?.write(to: folder.appendingPathComponent(name + ".png"))
+                print("\(name): \(Int(s.frame.width))x\(Int(s.frame.height))")
+            } catch { print("\(name): \(error.localizedDescription) window=\(w.frame) visible=\(w.isVisible) screen=\(String(describing: w.screen?.frame)) space=\(w.isOnActiveSpace)") }
+        }
+        let panel = PillPanel(model: m)
+        panel.present()
+        for dark in [false, true] {
+            let tail = dark ? "-dark" : ""
+            panel.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
+            m.pose(phase: .idle); await shoot("panel-idle" + tail, panel)
+            m.pose(phase: .working, status: "Typing", request: "x", reply: "I’ll add those three dates to your calendar, starting with the dentist."); await shoot("panel-working" + tail, panel)
+            m.pose(phase: .working, status: "Waiting for you", question: .init(text: "Click “Send” in Mail?"), mic: true); await shoot("panel-question" + tail, panel)
+            m.pose(phase: .idle, mic: true, hearing: "Find the cheapest flight to Denver on"); await shoot("panel-listening" + tail, panel)
+            m.pose(phase: .problem, reply: "You’ve hit your Claude API rate limit. Try again in a moment."); await shoot("panel-problem" + tail, panel)
+            m.pose(phase: .done, reply: String(repeating: "A long answer that goes on for a while to check that it scrolls. ", count: 14)); await shoot("panel-long" + tail, panel)
+        }
+        m.pose(phase: .idle)
+        panel.dismiss()
+        func window(_ v: some View) -> NSWindow {
+            let w = NSWindow(contentViewController: NSHostingController(rootView: v))
+            w.styleMask = [.titled, .closable]
+            w.isReleasedWhenClosed = false
+            w.center()
+            return w
+        }
+        for tab in 0..<4 {
+            if tab == 3 { m.prefs.extraBlockedApps = [:] }
+            let w = window(SettingsView(model: m, tab: tab)); w.title = "Claude Skydive Settings"
+            await shoot("settings-\(tab)", w); w.close()
+        }
+        m.pose(phase: .idle, account: .none)
+        let s = window(SetupView(model: m, fixed: [.accessibility: true, .screen: false])); s.title = "Set Up"
+        await shoot("setup", s); s.close()
+        // The drawing layer, over a plain backdrop.
+        let sheet = NSWindow(contentRect: CGRect(x: 200, y: 200, width: 900, height: 560), styleMask: .borderless, backing: .buffered, defer: false)
+        sheet.isReleasedWhenClosed = false
+        sheet.backgroundColor = NSColor(white: 0.95, alpha: 1)
+        let v = NSView(frame: CGRect(x: 0, y: 0, width: 900, height: 560))
+        sheet.contentView = v
+        let top = InkRenderer.topLeftLayer(in: v)
+        let shapes: [(SkydiveCore.Shape, InkColor)] = [(.circle(center: Point(160, 150), radius: 60), .coral), (.box(Rect(300, 90, 180, 110)), .sky), (.arrow(from: Point(700, 360), to: Point(250, 180)), .violet),
+                                           (.highlight(Rect(560, 110, 240, 40)), .sun), (.line([Point(90, 400), Point(200, 340), Point(300, 420), Point(420, 350)]), .mint),
+                                           (.label("Click here first, then choose the folder you want to share", at: Point(610, 380)), .violet), (.label("Edge label", at: Point(890, 555)), .coral)]
+        for (shape, color) in shapes {
+            InkRenderer.layers(for: shape, color: color.nsColor, scale: 1, canvas: v.bounds.size, contentsScale: 2, delay: 0).forEach { top.addSublayer($0) }
+        }
+        await shoot("ink", sheet)
+    }
+}

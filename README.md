@@ -1,0 +1,111 @@
+<p align="center"><img src="assets/logo.png" width="128" alt="Claude Skydive logo"></p>
+<h1 align="center">Claude Skydive</h1>
+
+A Mac app that lets Claude use your screen beside you, live. Press a shortcut, say or type what you want, and watch
+Claude move the real pointer, click and type in the app you have open. Grab the mouse and it steps aside.
+
+**This is an unofficial, independent project. It is not made, endorsed or supported by Anthropic or OpenAI.**
+"Claude" is Anthropic's name, and "Skydive" is the name of a feature in OpenAI's ChatGPT. The idea of working live in the
+foreground comes from that feature. All code and artwork here are original.
+
+<p align="center"><img src="docs/panel-working.png" width="520" alt="The panel while Claude is typing"></p>
+
+## What it does
+
+- **Works in front of you.** It uses your real pointer and keyboard in whatever app is open.
+- **Starts early.** Each step runs as soon as Claude has written it, before the whole reply is finished.
+- **Takes corrections.** Type or talk while it works, and it changes course.
+- **Points things out.** It can draw arrows, circles and labels on your screen to explain something.
+- **Listens, if you want.** Speech becomes text on your Mac. Only the text is sent.
+
+## What you need
+
+- A Mac with macOS 26 or later, and Xcode to build it (tested only on macOS 27 with Xcode 27)
+- One of the three ways to connect Claude, below
+
+## Build it
+
+```bash
+scripts/build-app.sh
+```
+
+```bash
+open "dist/Claude Skydive.app"
+```
+
+The app then walks you through its permissions.
+
+<p align="center"><img src="docs/setup.png" width="380" alt="The Set Up window"></p>
+
+| Switch in System Settings, Privacy & Security | Why |
+|---|---|
+| Accessibility | To use the mouse and keyboard |
+| Screen & System Audio Recording | To see the screen, only while it is in use |
+| Input Monitoring | To notice you taking over, if macOS asks about each app separately |
+
+Recent macOS versions can limit Accessibility to apps you approve one at a time. That works: macOS asks the first time
+Claude needs a new app, and Claude waits for your answer.
+
+**After each rebuild** macOS treats the app as a new one. If a switch is on but Set Up still says "Turn on", remove Claude
+Skydive from that list with the − button and add it again. Signing with your own Developer ID avoids this:
+`SIGN_IDENTITY="Developer ID Application: …" scripts/build-app.sh`.
+
+## Connect Claude
+
+1. **With your Claude plan, through Claude Code or Claude Desktop.** Turn on Settings, Connect, and copy the line it shows.
+   Claude Code or Claude Desktop then uses this app as a tool, within your plan's normal limits. You approve each connection.
+2. **With a browser sign-in, no API key.** This uses a Claude Console account through Anthropic's own `ant` command line tool:
+   `brew install anthropics/tap/ant`. Usage is billed to that account as API usage. Max and Ultra plans include monthly API
+   credits, which you claim on claude.ai.
+3. **With an API key.** It is kept in your Mac's Keychain.
+
+The app can't sign in to claude.ai with your plan directly, because Anthropic doesn't allow other apps to do that.
+
+## Use it
+
+| | |
+|---|---|
+| Open the panel | ⌃⌥ Space (you can change it) |
+| Stop | Esc twice, the Stop button, or say "stop" |
+| Take over | Move the mouse or type. Claude skips its remaining steps and looks again |
+
+## Safety
+
+Claude can make mistakes, and text on a page can try to mislead it. Stay at the screen while it works.
+
+<p align="center"><img src="docs/panel-question.png" width="520" alt="The panel asking before it clicks Send"></p>
+
+- It asks before steps that look risky, such as Send, Delete, Buy or running a command. It goes by the button's label, so
+  it can miss one with an unusual name.
+- It doesn't click password fields or type into them. While any password field has focus, macOS hides the keyboard from
+  other apps, so Esc couldn't stop Claude. It does nothing until the field loses focus.
+- It can't see or touch password managers, Keychain Access, the Claude app or itself. You can block more apps.
+- **Other programs can press its buttons.** If another tool on your Mac can control the mouse, it can also press Allow or Yes.
+
+## Privacy
+
+While it works, pictures of your screen and your words go to Claude: straight to Anthropic's API, or to the Claude app you
+connected. Blocked apps are left out of the pictures. Nothing goes to the author of this project, and there is no tracking.
+The app's log on your Mac notes events such as "Esc twice", never what is on screen, typed or said.
+
+## How it compares with ChatGPT's Skydive
+
+It aims for the same feel, but it isn't as fast. ChatGPT's Skydive streams live video and sound to its model. Claude works
+from still pictures, one after each group of steps. In the practice window a click and a fresh picture took about 0.7
+seconds, plus the time Claude needs to think.
+
+## Tests
+
+```bash
+swift test
+```
+
+`scripts/build-app.sh --playground` also builds a harmless practice window, and `scripts/e2e.py <folder>` drives the real app
+against it. Add `--by-hand` to check that a real mouse and a real Esc key stop it.
+
+Not tested yet: a full task with the Claude API, the browser sign-in with the real `ant` tool, live microphone use, use from
+Claude Code or Claude Desktop, and Accessibility turned on for every app.
+
+## Licence
+
+[MIT](LICENSE)
