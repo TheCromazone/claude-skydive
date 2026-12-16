@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Foundation
 import Testing
 @testable import SkydiveCore
@@ -220,6 +221,36 @@ final class LocalHTTP: @unchecked Sendable {
         await h.waitUntilQuiet()
         #expect((ContinuousClock.now - t).seconds > 0.8)
     }
+    @Test(arguments: FakeWatch.End.allCases) func theEndOfWatchingCounts(_ end: FakeWatch.End) {
+        let w = FakeWatch(), h = w.hands
+        #expect(h.start() && h.start() && h.isWatching && w.opened == 1)
+        let before = (h.count, h.lapses)
+        w.end(end)
+        #expect(h.count == before.0 + 1 && h.lapses == before.1 + 1 && !h.isWatching && w.closed == 1)
+        h.stop()
+        #expect(h.count == before.0 + 1 && w.closed == 1)
+        (w.allowed, w.on) = (true, true)
+        #expect(h.start() && w.opened == 2 && h.count == before.0 + 1)
+    }
+    @Test func aPauseInTheWatchCounts() throws {
+        let w = FakeWatch(), h = w.hands, e = try #require(CGEvent(source: nil))
+        h.start()
+        for type in [CGEventType.tapDisabledByTimeout, .tapDisabledByUserInput] {
+            let before = (h.count, h.lapses)
+            w.on = false
+            h.handle(type, e)
+            #expect(h.isWatching && h.count == before.0 + 1 && h.lapses == before.1 + 1)  // on again, but something may have been missed
+        }
+    }
+    @Test func doesNotWatchWithoutPermission() {
+        let w = FakeWatch()
+        w.allowed = false
+        #expect(!w.hands.start() && w.opened == 0)  // macOS could agree and leave out the keyboard
+        (w.allowed, w.opens) = (true, false)
+        #expect(!w.hands.start() && !w.hands.isWatching)
+        (w.opens, w.startsOn) = (true, false)
+        #expect(!w.hands.start() && w.closed == 1)
+    }
     @Test func escapeTwiceStops() {
         let h = Hands(), hits = Counter()
         h.onDoubleEscape = { hits.add() }
@@ -233,27 +264,283 @@ final class LocalHTTP: @unchecked Sendable {
         #expect(hits.n == 1)
     }
 }
+
+/// macOS's side of the take-over watch, without a real event tap or permission.
+final class FakeWatch: @unchecked Sendable {
+    enum End: CaseIterable, Sendable { case stopped, switchedOff, permissionGone }
+    var allowed = true, opens = true, startsOn = true, on = false, opened = 0, closed = 0
+    private var made: Hands!
+    var hands: Hands { made }
+    init() {
+        made = Hands(isAllowed: { [unowned self] in allowed }, open: { [unowned self] _ in
+            guard opens else { return nil }
+            (opened, on) = (opened + 1, startsOn)
+            return Hands.Tap(isOn: { self.on }, turnOn: { self.on = true }, close: { self.closed += 1; self.on = false })
+        })
+    }
+    func end(_ how: End) {
+        switch how { case .stopped: hands.stop(); case .switchedOff: on = false; case .permissionGone: allowed = false }
+    }
+}
+
+/// The real hands, pilot and engine. Only macOS is missing: nothing is tapped, asked for or sent.
+@Suite(.serialized) struct FailsClosed {
+    private static let up: Set<CGEventType> = [.keyUp, .leftMouseUp, .rightMouseUp, .otherMouseUp]
+    private final class Sent: @unchecked Sendable {
+        private let lock = NSLock()
+        private var all: [CGEventType] = [], asked = 0, lostAt: Int?
+        var types: [CGEventType] { lock.withLock { all } }
+        /// What macOS got after the first no.
+        var afterLoss: [CGEventType] { lock.withLock { lostAt.map { Array(all[$0...]) } ?? [] } }
+        /// Says yes this many times.
+        func allows(_ n: Int) -> Bool { lock.withLock { asked += 1; if asked > n, lostAt == nil { lostAt = all.count }; return asked <= n } }
+        func add(_ e: CGEvent) -> Int { lock.withLock { all.append(e.type); return all.count } }
+        /// A press that was never let go, or a release of something that was not pressed.
+        var isBalanced: Bool {
+            types.reduce(into: (held: 0, ok: true)) { r, t in
+                if [.keyDown, .leftMouseDown, .rightMouseDown, .otherMouseDown].contains(t) { r.held += 1 }
+                if FailsClosed.up.contains(t) { r.held -= 1; r.ok = r.ok && r.held >= 0 }
+            } == (0, true)
+        }
+    }
+    enum Route: CaseIterable, Sendable { case move, click, triple, button, drag, scroll, type, returns, press, hold }
+    private func send(_ route: Route, with p: Pilot) async throws {
+        let far = CGPoint(x: 60, y: 0), x = KeyChord(key: .code(7, name: "x"))
+        switch route {
+        case .move: try await p.move(to: far)
+        case .click: try await p.click(.right, count: 1, at: .zero, modifiers: [])
+        case .triple: try await p.click(.left, count: 3, at: .zero, modifiers: [])
+        case .button: try await p.button(down: true); try await p.button(down: false)
+        case .drag: try await p.drag(from: .zero, to: far, modifiers: [])
+        case .scroll: try await p.scroll(.down, amount: 4, at: nil, modifiers: [])
+        case .type: try await p.type("abcdef")
+        case .returns: try await p.type("a\n\n\n")
+        case .press: try await p.press(x, times: 5)
+        case .hold: try await p.hold(x, seconds: 0.3)
+        }
+    }
+
+    @Test(arguments: Route.allCases) func aStepStopsWhereverTheWatchEnds(_ route: Route) async throws {
+        let whole = Sent()
+        try await send(route, with: Pilot(pointer: { .zero }, post: { e, _ in _ = whole.add(e) }))
+        let presses = whole.types.filter { !Self.up.contains($0) }.count
+        #expect(presses > 0)
+        for n in 0..<min(presses, 12) {
+            let sent = Sent()
+            let p = Pilot(pointer: { .zero }, mayGoOn: { sent.allows(n) }, post: { e, _ in _ = sent.add(e) })
+            await #expect(throws: ActionError.self) { try await send(route, with: p) }
+            await p.releaseEverything()  // as the runner does after any failure
+            let names = sent.types.map(\.rawValue)
+            #expect(sent.afterLoss.allSatisfy(Self.up.contains), "\(route) after \(n): \(names)")  // nothing new
+            #expect(sent.afterLoss.count <= 1 && sent.isBalanced, "\(route) after \(n): \(names)")  // let go of what was pressed, and only that
+            print("PILOT \(route) lost after \(n): \(names), after the loss: \(sent.afterLoss.map(\.rawValue))")
+        }
+    }
+
+    @Test func aReleaseNobodyNeedsIsNotSent() async {
+        for watched in [false, true] {
+            let sent = Sent(), p = Pilot(pointer: { .zero }, mayGoOn: { watched }, post: { e, _ in _ = sent.add(e) })
+            await #expect(throws: ActionError.self) { try await p.button(down: false) }  // the person may be holding it
+            await p.releaseEverything()
+            #expect(sent.types.isEmpty && !Pilot.notYet())
+            guard watched else { continue }
+            try? await p.button(down: true)
+            await p.releaseEverything()  // and what was let go once is not let go again
+            await #expect(throws: ActionError.self) { try await p.button(down: false) }
+            await p.releaseEverything()
+            #expect(sent.types == [.leftMouseDown, .leftMouseUp])
+        }
+    }
+
+    /// The word that the watch lapsed can come late, when whoever is next already holds something.
+    @Test func aLateReleaseLeavesTheNextPressAlone() async throws {
+        let sent = Sent(), p = Pilot(pointer: { .zero }, post: { e, _ in _ = sent.add(e) })
+        await p.set(appByApp: true, lapses: 0, mayGoOn: { true })
+        try await p.button(down: true)
+        await p.set(appByApp: true, lapses: 1, mayGoOn: { true })  // the next step, after a lapse
+        #expect(sent.types == [.leftMouseDown, .leftMouseUp])
+        try await p.button(down: true)
+        await p.release(before: 1)
+        #expect(sent.types == [.leftMouseDown, .leftMouseUp, .leftMouseDown])
+        await p.release(before: 2)
+        #expect(sent.types == [.leftMouseDown, .leftMouseUp, .leftMouseDown, .leftMouseUp])
+    }
+
+    /// Every lapse takes away what was seen before it, also one that is over again.
+    @MainActor @Test(arguments: Off.allCases) func aLapseChangesTheMarkOnPictures(_ how: Off) async throws {
+        let w = FakeWatch()
+        let engine = Engine(overlay: Overlay(), hands: w.hands, pilot: Pilot(pointer: { .zero }, post: { _, _ in }), isTrusted: { true }, askToListen: {})
+        #expect(await engine.watchMark() == nil)
+        await engine.startWatching()
+        let mark = try #require(await engine.watchMark())
+        #expect(await engine.watchMark() == mark)
+        switch how {
+        case .stopped: w.end(.stopped)
+        case .switchedOff: w.end(.switchedOff)
+        case .permissionGone: w.end(.permissionGone)
+        case .paused: w.hands.handle(.tapDisabledByTimeout, try #require(CGEvent(source: nil)))
+        }
+        #expect(await (engine.watchMark() != nil) == (how == .paused))
+        w.allowed = true
+        await engine.startWatching()
+        #expect(await engine.watchMark() == mark + 1)
+    }
+
+    @Test(arguments: [Route.click, .press, .button, .drag, .hold]) func cancellingStillLetsGo(_ route: Route) async {
+        let sent = Sent(), p = Pilot(pointer: { .zero }, post: { e, _ in if sent.add(e) == 1 { withUnsafeCurrentTask { $0?.cancel() } } })
+        await Task { try? await send(route, with: p) }.value
+        await p.releaseEverything()
+        #expect(sent.isBalanced && sent.types.count == 2, "\(route): \(sent.types.map(\.rawValue))")
+    }
+
+    @Test func aHeldKeyIsLetGoSoonAfterTheWatchEnds() async {
+        let sent = Sent(), start = ContinuousClock.now
+        let p = Pilot(pointer: { .zero }, mayGoOn: { sent.allows(3) }, post: { e, _ in _ = sent.add(e) })
+        await #expect(throws: ActionError.self) { try await p.hold(KeyChord(key: .code(7, name: "x")), seconds: 5) }
+        #expect(sent.types == [.keyDown, .keyUp] && ContinuousClock.now - start < .seconds(2))
+    }
+
+    enum Loss: CaseIterable, Sendable { case switchedOff, permissionGone, paused, untrusted, restarted }
+    @MainActor @Test(arguments: Loss.allCases) func theEngineStopsMidWord(_ loss: Loss) async throws {
+        let w = FakeWatch(), sent = Sent(), trusted = Switch()
+        let pilot = Pilot(pointer: { .zero }, mayGoOn: { false }, post: { e, _ in
+            guard sent.add(e) == 3 else { return }  // the second letter goes down
+            switch loss {
+            case .switchedOff: w.end(.switchedOff)
+            case .permissionGone: w.end(.permissionGone)
+            case .paused: w.hands.handle(.tapDisabledByTimeout, e)
+            case .untrusted: trusted.set(false)
+            case .restarted: w.end(.switchedOff); _ = w.hands.start()
+            }
+        })
+        let engine = Engine(overlay: Overlay(), hands: w.hands, pilot: pilot, isTrusted: { trusted.isOn }, askToListen: { Issue.record("Asked for a permission") })
+        await engine.startWatching()
+        guard !IsSecureEventInputEnabled() else { return }  // a password field has focus on this Mac right now
+        await #expect { try await engine.type("abcdef") } throws: { if case .interrupted = $0 as? ActionError { true } else { false } }
+        #expect(sent.types == [.keyDown, .keyUp, .keyDown, .keyUp])
+    }
+
+    @MainActor @Test func theEngineSendsNothingWithoutAWatch() async {
+        for (trusts, allowed, opens) in [(false, true, true), (true, false, true), (true, true, false)] {
+            let w = FakeWatch(), sent = Sent(), asked = Counter()
+            (w.allowed, w.opens) = (allowed, opens)
+            let pilot = Pilot(pointer: { .zero }, mayGoOn: { false }, post: { e, _ in _ = sent.add(e) })
+            let engine = Engine(overlay: Overlay(), hands: w.hands, pilot: pilot, isTrusted: { trusts }, askToListen: { asked.add() })
+            await engine.startWatching()
+            #expect(asked.n == 0)
+            let s = Snapshot(jpeg: Data(), mapper: DisplayMapper(image: Size(100, 100), display: Rect(0, 0, 100, 100)))
+            await #expect(throws: ActionError.self) { try await engine.type("a") }
+            await #expect(throws: ActionError.self) { try await engine.aim(at: Point(1, 1), on: s) }
+            await #expect(throws: ActionError.self) { try await engine.perform(.key(KeyChord(key: .code(7, name: "x")), times: 1), on: s) }
+            await #expect(throws: ActionError.self) { _ = try await engine.open("No such app, and it must not even look") }
+            #expect(sent.types.isEmpty && asked.n == (trusts ? 4 : 0))
+        }
+    }
+
+    enum Off: CaseIterable, Sendable { case stopped, switchedOff, permissionGone, paused }
+    @MainActor @Test(arguments: Off.allCases) func nothingStaysPressedOnceTheWatchIsOff(_ how: Off) async throws {
+        let w = FakeWatch(), sent = Sent(), pilot = Pilot(pointer: { .zero }, post: { e, _ in _ = sent.add(e) })
+        let engine = Engine(overlay: Overlay(), hands: w.hands, pilot: pilot, isTrusted: { true }, askToListen: {})
+        await engine.startWatching()
+        try await pilot.button(down: true)
+        switch how {
+        case .stopped: w.end(.stopped)
+        case .switchedOff: w.end(.switchedOff)
+        case .permissionGone: w.end(.permissionGone)
+        case .paused: w.hands.handle(.tapDisabledByTimeout, try #require(CGEvent(source: nil)))
+        }
+        #expect(w.hands.isWatching == (how == .paused))  // asking is how the app finds out
+        for _ in 0..<200 where sent.types.count < 2 { try await Task.sleep(for: .milliseconds(5)) }
+        #expect(sent.types == [.leftMouseDown, .leftMouseUp])
+    }
+}
+final class Switch: @unchecked Sendable { private let l = NSLock(); private var v = true; var isOn: Bool { l.withLock { v } }; func set(_ x: Bool) { l.withLock { v = x } } }
+
 final class Counter: @unchecked Sendable { private let l = NSLock(); private var v = 0; var n: Int { l.withLock { v } }; func add() { l.withLock { v += 1 } } }
 
-@Suite struct WhoseWindow {
-    let screen = CGRect(x: 0, y: 0, width: 1512, height: 982), free = CGRect(x: 0, y: 33, width: 1512, height: 892)
-    func owner(_ x: Double, _ y: Double) -> pid_t? {
-        typealias W = AX.Window
-        // Front to back, as macOS lists them, with another app's see-through layer over everything.
-        let w = [W(pid: 9, owner: "Window Server", layer: 2_147_483_630, frame: CGRect(x: 500, y: 600, width: 28, height: 40)),
-                 W(pid: 5, owner: "Other", layer: 104, frame: CGRect(x: 502, y: 5, width: 509, height: 116)),
-                 W(pid: 5, owner: "Other", layer: 102, frame: screen),
-                 W(pid: 9, owner: "Window Server", layer: 24, frame: CGRect(x: 0, y: 0, width: 1512, height: 33)),
-                 W(pid: 4, owner: "Dock", layer: 20, frame: screen), W(pid: 1, owner: "Us", layer: 3, frame: CGRect(x: 496, y: 35, width: 520, height: 300)),
-                 W(pid: 2, owner: "Front", layer: 0, frame: CGRect(x: 100, y: 100, width: 800, height: 600)),
-                 W(pid: 3, owner: "Back", layer: 0, frame: screen)]
-        return AX.owner(at: CGPoint(x: x, y: y), windows: w, displays: [screen], free: [free], me: 1, front: 2)
+func built(_ name: String) -> URL { Bundle(for: Counter.self).bundleURL.deletingLastPathComponent().appendingPathComponent(name) }
+
+/// Real windows of separate programs, shown for a moment near the left edge of the screen.
+@Suite(.serialized) struct WhoGetsTheClick {
+    private final class Cover {
+        let process = Process(), input = Pipe(), output = Pipe()
+        var pid: pid_t { process.processIdentifier }
+        init(_ kind: String) throws {
+            process.executableURL = built("SkydivePlayground")
+            process.arguments = ["--cover", kind, "30", "640", "60", "60"]
+            process.standardInput = input; process.standardOutput = output
+            try process.run()
+            _ = output.fileHandleForReading.availableData  // "ready"
+        }
+        deinit { try? input.fileHandleForWriting.close(); process.waitUntilExit() }
     }
-    @Test func findsTheAppUnderThePointer() {
-        #expect(owner(510, 610) == 2 && owner(600, 200) == 2 && owner(1300, 500) == 3)
-        #expect(owner(600, 60) == 5, "another app's bar")
-        #expect(owner(40, 10) == 2, "the menu bar")
-        #expect(owner(700, 960) == 4, "the Dock")
+    private let p = CGPoint(x: 60, y: 670)
+    /// AppKit answers 0 for every point until the app object exists, which it may not when these run on their own.
+    @MainActor init() { _ = NSApplication.shared }
+    @MainActor private func settles(on pid: pid_t) async -> Bool {
+        for _ in 0..<40 {
+            if AX.owner(at: p) == pid { try? await Task.sleep(for: .milliseconds(100)); return AX.owner(at: p) == pid }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return false
+    }
+
+    @MainActor @Test func passesOverWindowsThatLetClicksThrough() async throws {
+        let base = try Cover("base")
+        #expect(await settles(on: base.pid))
+        let drawing = try Cover("through")
+        try await Task.sleep(for: .milliseconds(300))
+        let above = AX.Window.all().filter { $0.frame.contains(p) }.map(\.pid)
+        #expect(above.firstIndex(of: drawing.pid)! < above.firstIndex(of: base.pid)!)  // it really is on top
+        #expect(AX.owner(at: p) == base.pid)
+    }
+    @MainActor @Test(arguments: ["solid", "glass"]) func countsEveryOverlayThatTakesClicks(_ kind: String) async throws {
+        let base = try Cover("base")
+        #expect(await settles(on: base.pid))
+        let overlay = try Cover(kind)
+        #expect(await settles(on: overlay.pid))
+    }
+    @MainActor @Test func noticesAnOverlayThatComesInFront() async throws {
+        let base = try Cover("base")
+        #expect(await settles(on: base.pid))
+        let before = AX.owner(at: p)
+        var overlay: Cover? = try Cover("solid")
+        #expect(await settles(on: overlay!.pid) && AX.owner(at: p) != before)
+        overlay = nil
+        #expect(await settles(on: base.pid))
+    }
+}
+
+@Suite struct WhoIsConnected {
+    private func run(_ path: String, _ args: [String], _ socket: String) throws -> (Process, Pipe) {
+        let p = Process(), input = Pipe()
+        p.executableURL = URL(fileURLWithPath: path); p.arguments = args
+        p.environment = ["SKYDIVE_SOCKET": socket]; p.standardInput = input; p.standardOutput = Pipe()
+        try p.run()
+        return (p, input)
+    }
+    @Test func aReconnectIsTheSameAndAnotherProgramIsNot() async throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-peer-\(getpid()).sock").path, lock = NSLock()
+        nonisolated(unsafe) var ids: [String] = []
+        let server = LocalServer { id in
+            lock.withLock { ids.append(id) }
+            return MCPSession(id: id, cockpit: Bridge.StillMac(), policy: { SafetyPolicy() }, hooks: .init(authorize: { _ in .allowed }, status: { _ in }))
+        }
+        try server.start(path: path)
+        defer { server.stop(path: path) }
+        func next(_ program: String, _ args: [String] = []) async throws -> String {
+            let n = lock.withLock { ids.count }, (p, input) = try run(program, args, path)
+            for _ in 0..<60 where lock.withLock({ ids.count }) == n { try await Task.sleep(for: .milliseconds(50)) }
+            try input.fileHandleForWriting.close()
+            p.waitUntilExit()
+            return try #require(lock.withLock { ids.count > n ? ids.last : nil })
+        }
+        let relay = built("skydive-mcp").path
+        let first = try await next(relay), again = try await next(relay)
+        #expect(first == again && first == Peer.Process(getpid())?.id)  // two relays, both started by this test
+        let other = try await next("/bin/sh", ["-c", "\"$0\"; true", relay])  // the same relay, started by another program
+        #expect(other != first)
+        #expect(Peer.isRunning(first) && !Peer.isRunning(other) && !Peer.isRunning("\(getpid())@0.0"))
     }
 }
 
@@ -280,8 +567,9 @@ final class Counter: @unchecked Sendable { private let l = NSLock(); private var
         #expect(Opener.runsCode(script) && Opener.runsCode(URL(fileURLWithPath: "/x/a.command")) && !Opener.runsCode(note) && !Opener.runsCode(dir))
     }
     @Test @MainActor func mapsKeysOnThisKeyboard() {
-        for c in "abcxyz0129/-=" { #expect(Pilot.keyCode(for: c) != nil, "\(c)") }
-        #expect(Pilot.keyCode(for: "?")?.shift == true && Pilot.keyCode(for: "a")?.shift == false && Pilot.keyCode(for: "漢") == nil)
+        let keys = Pilot.keys()
+        for c in "abcxyz0129/-=" { #expect(keys[c] != nil, "\(c)") }
+        #expect(keys["?"]?.shift == true && keys["a"]?.shift == false && keys["漢"] == nil)
     }
 }
 
@@ -289,10 +577,24 @@ final class Counter: @unchecked Sendable { private let l = NSLock(); private var
 @Suite struct Bridge {
     final class StillMac: Cockpit, @unchecked Sendable {
         let released = Counter()
-        func snapshot(settled: Bool) async throws -> Snapshot { Snapshot(jpeg: Data(repeating: 7, count: 300_000), mapper: DisplayMapper(image: Size(100, 100), display: Rect(0, 0, 100, 100))) }
+        var dragLookup: ((CGPoint) -> TargetInfo)?
+        var aimed = false, dragged = false
+        func snapshot(settled: Bool) async throws -> Snapshot { Snapshot(jpeg: Data(repeating: 7, count: 300_000), mapper: DisplayMapper(image: Size(100, 100), display: Rect(0, 0, 100, 100)), watch: 0) }
+        func watchMark() async -> Int? { 0 }
         func zoom(_ r: Rect, on s: Snapshot) async throws -> Data { Data() }
-        func target(of a: ComputerAction, on s: Snapshot) async -> TargetInfo { TargetInfo() }
-        func perform(_ a: ComputerAction, on s: Snapshot) async throws -> String { if case .wait(let t) = a { try await Task.sleep(for: .seconds(t)) }; return "OK" }
+        func target(of a: ComputerAction, on s: Snapshot) async -> TargetInfo {
+            if case .drag(let from, let to, _) = a, let dragLookup {
+                return await Engine.dragTarget(from: CGPoint(x: from.x, y: from.y), to: CGPoint(x: to.x, y: to.y),
+                                               blocked: SafetyPolicy.defaultBlockedApps, lookup: dragLookup)
+            }
+            return TargetInfo()
+        }
+        func aim(at p: Point, on snapshot: Snapshot) async throws { aimed = true }
+        func perform(_ a: ComputerAction, on s: Snapshot) async throws -> String {
+            if case .drag = a { dragged = true }
+            if case .wait(let t) = a { try await Task.sleep(for: .seconds(t)) }
+            return "OK"
+        }
         func type(_ t: String) async throws {}
         func releaseEverything() async { released.add() }
         func draw(_ d: Drawing, on s: Snapshot) async {}
@@ -306,14 +608,14 @@ final class Counter: @unchecked Sendable { private let l = NSLock(); private var
 
     @Test func passesWholeConversations() async throws {
         let mac = StillMac()
-        let path = "/tmp/skydive-test-\(getpid()).sock"
-        let server = LocalServer { MCPSession(cockpit: mac, policy: { SafetyPolicy() }, hooks: .init(authorize: { _ in true }, status: { _ in })) }
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("skydive-test-\(getpid()).sock").path
+        let server = LocalServer { MCPSession(id: $0, cockpit: mac, policy: { SafetyPolicy() }, hooks: .init(authorize: { _ in .allowed }, status: { _ in })) }
         try server.start(path: path)
         defer { server.stop(path: path) }
         var info = stat()
         #expect(stat(path, &info) == 0 && info.st_mode & 0o777 == 0o600)
 
-        let relay = Bundle(for: Counter.self).bundleURL.deletingLastPathComponent().appendingPathComponent("skydive-mcp")
+        let relay = built("skydive-mcp")
         let p = Process(), input = Pipe(), output = Pipe()
         p.executableURL = relay
         p.environment = ["SKYDIVE_SOCKET": path]
@@ -375,5 +677,243 @@ final class Counter: @unchecked Sendable { private let l = NSLock(); private var
         m.note([5], at: at(0))  // changed earlier, then rested
         for ms in stride(from: 1010, to: 3000, by: 33) { m.note([5], at: at(ms)) }
         #expect(m.lastReaction(since: at(1000)).map { $0 > at(2900) } == true)
+    }
+}
+
+@Suite struct TargetingTests {
+    @Test func aLeftoverDraftDoesNotBlockTypingOrMoving() {
+        #expect(PanelAction.decide(isKey: false, hasDraft: true, question: false, access: false,
+                                   busy: false, mouseDown: false) == .proceed)
+    }
+
+    @Test func panelProtectsActiveEditingAndUnsafeMoves() {
+        for key in [true, false] {
+            func decide(draft: Bool = false, question: Bool = false, access: Bool = false, busy: Bool = false,
+                        mouse: Bool = false, hit: Bool = true, room: Bool = true) -> PanelAction {
+                PanelAction.decide(isKey: key, hasDraft: draft, question: question, access: access,
+                                   busy: busy, mouseDown: mouse, ownsPoint: hit, hasRoom: room)
+            }
+            #expect(decide() == (key ? .yieldKeyboard : .proceed))
+            if key { #expect(decide(draft: true) == .writing) }
+            #expect(decide(question: true) == .question)
+            #expect(decide(access: true) == .question)
+            #expect(decide(busy: true) == .busy)
+            #expect(decide(mouse: true) == .busy)
+            #expect(decide(hit: false) == .stop)
+            #expect(decide(room: false) == .stop)
+            if !key {
+                #expect(decide(draft: true, question: true) == .question)
+                #expect(decide(draft: true, mouse: true) == .busy)
+                #expect(decide(draft: true, hit: false) == .stop)
+                #expect(decide(draft: true, room: false) == .stop)
+            }
+        }
+    }
+
+    @Test func panelChecksBeforeLookupAndAgainAtDispatch() throws {
+        let notes = TargetInfo(appName: "Notes", bundleID: "com.apple.Notes", processID: 42)
+        let idle = PanelAction.decide(isKey: false, hasDraft: true, question: false, access: false, busy: false, mouseDown: false)
+        #expect(Engine.keyboardTarget(idle) { notes } == notes)
+        try Engine.checkKeyboard(idle)
+        for (action, reason) in [(PanelAction.writing, "writing"), (.question, "question"), (.busy, "mouse or keyboard"),
+                                 (.yieldKeyboard, "keyboard"), (.stop, "keyboard")] {
+            let t = Engine.keyboardTarget(action) { Issue.record("Looked past the panel"); return notes }
+            let why = try #require(t.panelRefusal)
+            #expect(why.contains(reason))
+            #expect(SafetyPolicy().review(.type("a"), target: t) == .block(why))
+            #expect(SafetyPolicy(blockedApps: []).review(.type("a"), target: t) == .block(why))
+            #expect(throws: action == .busy ? ActionError.interrupted(BatchRunner.personTookOver) : ActionError.blocked(why)) {
+                try Engine.checkKeyboard(action)
+            }
+        }
+    }
+
+    @MainActor @Test func dispatchChecksTheCurrentPanel() async throws {
+        let engine = Engine(overlay: Overlay())
+        engine.panelAction = { point in
+            #expect(point == nil)
+            return .proceed
+        }
+        try await engine.checkKeyboard()
+        engine.panelAction = { _ in .busy }
+        await #expect(throws: ActionError.interrupted(BatchRunner.personTookOver)) { try await engine.checkKeyboard() }
+        engine.panelAction = { _ in .yieldKeyboard }
+        await #expect(throws: ActionError.self) { try await engine.checkKeyboard() }
+    }
+
+    @Test func dragChecksThePointerBeforePosting() async {
+        let pilot = Pilot(pointer: { CGPoint(x: 12, y: 20) }, post: { _, _ in
+            Issue.record("Tried to post from an unverified drag start")
+            throw ActionError.failed("Fake event sink")
+        })
+        await #expect(throws: ActionError.failed("The pointer moved away from the start of the drag. Nothing was dragged.")) {
+            try await pilot.drag(from: CGPoint(x: 10, y: 20), to: CGPoint(x: 30, y: 40), modifiers: [])
+        }
+    }
+
+    @Test func dragMustStartAtTheCheckedPoint() throws {
+        let start = CGPoint(x: 10, y: 20)
+        try Pilot.checkDragStart(start, pointer: start)
+        try Pilot.checkDragStart(start, pointer: CGPoint(x: 9, y: 20))
+        for p in [CGPoint(x: 10, y: 21.01), CGPoint(x: 9, y: 19)] {
+            #expect(throws: ActionError.self) { try Pilot.checkDragStart(start, pointer: p) }
+        }
+    }
+
+    @Test func rechecksBothDragEndpointsBeforePressing() async throws {
+        let start = TargetInfo(bundleID: "com.example.source", processID: 4)
+        let drop = TargetInfo(bundleID: "com.example.drop", processID: 5)
+        for kind in ["unchanged", "start process", "drop process", "drop app", "drop lost"] {
+            let mac = Bridge.StillMac()
+            mac.dragLookup = { [unowned mac] p in
+                var t = p.x == 1 ? start : drop
+                if mac.aimed {
+                    switch (kind, p.x) {
+                    case ("start process", 1), ("drop process", 9): t.processID = 8
+                    case ("drop app", 9): t = TargetInfo(bundleID: "com.example.other", processID: 9)
+                    case ("drop lost", 9): t = TargetInfo()
+                    default: break
+                    }
+                }
+                return t
+            }
+            let runner = BatchRunner(cockpit: mac, policy: SafetyPolicy(), snapshot: try await mac.snapshot(settled: false))
+            let call = ToolCall(id: "1", name: "left_click_drag", toolset: "computer", input: ["start_coordinate": [1,1], "coordinate": [9,9]])
+            let result = await runner.run(AsyncStream { $0.yield(.call(call)); $0.finish() })
+            #expect(mac.aimed && mac.dragged == (kind == "unchanged") && result[0].isError == !mac.dragged, "\(kind)")
+        }
+    }
+    @Test func zoomsOnTheDisplayInThePicture() throws {
+        let all = [DisplayInfo(id: 1, bounds: CGRect(x: 0, y: 0, width: 1440, height: 900)), DisplayInfo(id: 2, bounds: CGRect(x: 1440, y: 0, width: 1920, height: 1080))]
+        func picture(_ r: Rect) -> DisplayMapper { DisplayMapper(image: Size(1366, 768), display: r) }
+        #expect(try Engine.display(of: picture(Rect(1440, 0, 1920, 1080)), in: all).id == 2)
+        #expect(throws: ActionError.self) { try Engine.display(of: picture(Rect(1440, 0, 1280, 720)), in: all) }  // unplugged or rearranged since
+    }
+    @Test func ownWindowAlwaysBlocksEvenWithAnUncertainHit() {
+        for hit in [AX.target(at: .zero, isOwnPanel: true, owner: nil),
+                    AX.target(at: .zero, isOwnPanel: false, owner: ProcessInfo.processInfo.processIdentifier)] {
+            #expect(SafetyPolicy().isBlocked(bundleID: hit.bundleID))
+            #expect(SafetyPolicy().review(.mouseDown, target: hit) == .block(SafetyPolicy.ownWindow))
+        }
+        let first = TargetInfo(bundleID: "com.spotify.client", processID: 123)
+        #expect(!first.sameApp(as: TargetInfo(bundleID: first.bundleID, processID: 456)))
+    }
+
+    @Test func eitherEndCanStopADrag() async {
+        let start = CGPoint(x: 20, y: 30), end = CGPoint(x: 90, y: 60)
+        let clear = TargetInfo(bundleID: "com.example.notes")
+        for stop in [TargetInfo(bundleID: "com.spotify.client", needsAccess: true),
+                     TargetInfo(bundleID: "com.apple.Passwords"), TargetInfo(bundleID: "dev.claudeskydive.app")] {
+            for point in [start, end] {
+                var hits: [CGPoint] = []
+                let target = await Engine.dragTarget(from: start, to: end, blocked: SafetyPolicy.defaultBlockedApps) { p in
+                    hits.append(p)
+                    return p == point ? stop : clear
+                }
+                #expect(target == stop)
+                #expect(hits == (point == end ? [end] : [end, start]))
+            }
+        }
+    }
+
+    @Test func movesWithinTheSameDisplayOrStaysPut() {
+        let visible = CGRect(x: -1200, y: 20, width: 1200, height: 800)
+        let top = CGRect(x: -860, y: 740, width: 520, height: 80)
+        let below = top.offsetBy(dx: 0, dy: -88)
+        #expect(Overlay.panelDestination(top, in: visible, avoiding: []) == below)
+        #expect(Overlay.panelDestination(top, in: visible, avoiding: [below]) == nil)
+        #expect(Overlay.panelDestination(below, in: visible, avoiding: [below.offsetBy(dx: 0, dy: -88)]) == top)
+        #expect(Overlay.panelDestination(top, in: top, avoiding: []) == nil)
+    }
+}
+
+@Suite struct AccessQuestionTests {
+    private let old = [7: CGRect(x: 0, y: 0, width: 460, height: 180)], new = CGRect(x: 500, y: 240, width: 460, height: 180)
+
+    @Test func followsTheQuestionFromAskedToAnswered() {
+        var q = AccessQuestion(before: Set(old.keys))
+        q.look(old, elapsed: .seconds(1))
+        #expect(q.stage == .asking)  // a window left over from something else is not this question
+        q.look(old.merging([9: new]) { $1 }, elapsed: .seconds(1.2))
+        #expect(q.stage == .shown(new))
+        q.look(old, elapsed: .seconds(30))
+        #expect(q.stage == .closed)
+    }
+    @Test func aFlickerIsNotAnAnswer() {
+        var q = AccessQuestion(before: [])
+        q.look([9: new], elapsed: .seconds(1))
+        q.look([:], elapsed: .seconds(1.5))
+        #expect(q.stage == .shown(new))
+    }
+    @Test func saysSoWhenMacOSShowsNothing() {
+        var q = AccessQuestion(before: Set(old.keys))
+        q.look(old, elapsed: .seconds(5))
+        #expect(q.stage == .missing)
+        q.look([9: new], elapsed: .seconds(6))  // late, but there
+        #expect(q.stage == .shown(new))
+    }
+}
+
+@Suite struct TypingTests {
+    private let keys: [Character: Pilot.Key] = ["1": .init(code: 18, shift: false), "*": .init(code: 28, shift: true)]
+
+    /// Calculator took only the "1" of "17*23=" when several characters shared a key press.
+    @Test func everyCharacterGetsItsOwnKeyPress() {
+        for text in ["17*23=", "17×23", "Zoë 👩‍👩‍👧 ok", "a\nb\tc", ""] {
+            let s = Pilot.strokes(for: text, keys: keys)
+            #expect(s.count == text.count && s.allSatisfy { $0.text.count == 1 } && s.map(\.text).joined() == text)
+        }
+    }
+    @Test func usesTheRealKeyWhereThereIsOne() {
+        let s = Pilot.strokes(for: "1*×", keys: keys)
+        #expect(s.map(\.key) == [.init(code: 18, shift: false), .init(code: 28, shift: true), .init(code: 0, shift: false)])
+    }
+    @Test func accentKeysAreNotPressedForText() {
+        let s = Pilot.strokes(for: "'", keys: ["'": .init(code: 39, shift: false, dead: true)])
+        #expect(s.map(\.key) == [.init(code: 0, shift: false)])
+    }
+
+    /// Reads keys one at a time, the way Calculator does.
+    final class Keypad: NSView {
+        var typed = ""
+        override func keyDown(with e: NSEvent) { if let c = e.characters?.first { typed.append(c) } }
+    }
+    /// Hands the app's own key events straight to a view. Nothing is sent to the rest of the Mac.
+    @MainActor private func press(_ strokes: [Pilot.Stroke], into view: NSView) throws {
+        for s in strokes {
+            let down = try #require(Pilot.events(for: s, source: CGEventSource(stateID: .privateState))[0])
+            view.keyDown(with: try #require(NSEvent(cgEvent: down)))
+        }
+    }
+    @MainActor @Test func sharedKeyPressesLoseAllButTheFirst() throws {
+        let pad = Keypad()
+        try press([.init(key: .init(code: 0, shift: false), text: "17*23=")], into: pad)  // how it was sent before
+        #expect(pad.typed == "1")
+    }
+    @MainActor @Test func aKeypadGetsEveryCharacter() throws {
+        for text in ["17*23=", "3.5+(2-1)/4", "17×23"] {
+            let pad = Keypad()
+            try press(Pilot.strokes(for: text, keys: Pilot.keys()), into: pad)
+            #expect(pad.typed == text)
+        }
+    }
+    @MainActor @Test(arguments: [
+        "The quick brown fox jumps over the lazy dog, 100% of the time! (\"Really?\") ~^`'",
+        "Zoë ate crème brûlée in Ångström — “naïve”… ok",
+        "e\u{301}a\u{308}n\u{303}",           // letters with separate accents
+        "🪂 👍🏽 🇨🇦 👩‍👩‍👧 ❤️ 🏴󠁧󠁢󠁥󠁮󠁧󠁿",   // emoji made of several parts
+        "漢字 かな 한글 Привет שלום",
+    ])
+    func aTextFieldGetsExactlyTheText(_ text: String) throws {
+        let w = NSWindow(contentRect: CGRect(x: 0, y: 0, width: 300, height: 100), styleMask: [.titled], backing: .buffered, defer: true)
+        let view = NSTextView(frame: CGRect(x: 0, y: 0, width: 300, height: 100))
+        w.contentView = view
+        try press(Pilot.strokes(for: text, keys: Pilot.keys()), into: view)
+        #expect(Array(view.string.unicodeScalars) == Array(text.unicodeScalars), "got \(view.string)")
+    }
+    @MainActor @Test func readsTheKeyboardLayout() {
+        let k = Pilot.keys()
+        #expect("abcxyz0123456789".allSatisfy { k[$0] != nil })
+        #expect(Set("0123456789".compactMap { k[$0]?.code }).count == 10)
     }
 }

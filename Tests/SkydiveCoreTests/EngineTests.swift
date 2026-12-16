@@ -19,7 +19,7 @@ private func checkHistories(_ c: FakeClaude, _ location: SourceLocation = #_sour
 }
 
 @Suite struct Runner {
-    let snap = Snapshot(jpeg: Data(), mapper: DisplayMapper(image: Size(1000, 600), display: Rect(0, 0, 2000, 1200)))
+    let snap = Snapshot(jpeg: Data(), mapper: DisplayMapper(image: Size(1000, 600), display: Rect(0, 0, 2000, 1200)), watch: 0)
     func run(_ mac: FakeMac, _ calls: [ToolCall]) async -> [ToolOutcome] {
         let (s, c) = AsyncStream<BatchItem>.makeStream()
         calls.forEach { c.yield(.call($0)) }
@@ -64,23 +64,293 @@ private func checkHistories(_ c: FakeClaude, _ location: SourceLocation = #_sour
         mac.accessAfter = n
         return mac
     }
-    private func patiently(_ mac: FakeMac, _ items: [BatchItem], patience: Duration = .seconds(5)) async -> [ToolOutcome] {
+    private func patiently(_ mac: FakeMac, _ items: [BatchItem], patience: Duration = .seconds(5), refusals: Refusals = Refusals(),
+                           requester: Requester = .person) async -> [ToolOutcome] {
         let (s, c) = AsyncStream<BatchItem>.makeStream()
         items.forEach { c.yield($0) }
         c.finish()
-        return await BatchRunner(cockpit: mac, policy: SafetyPolicy(), snapshot: snap, patience: patience).run(s)
+        return await BatchRunner(cockpit: mac, policy: SafetyPolicy(), snapshot: snap, patience: patience, refusals: refusals, requester: requester).run(s)
     }
-    @Test func waitsForMacOSToLetItIntoAnApp() async {
-        let mac = locked(after: 2)
-        let o = await patiently(mac, [.call(call("1", "left_click", ["coordinate": [1, 1]]))])
-        #expect(!o[0].isError && mac.log == ["macOS asks:Mail", "leftx1@1,1"])
+    private let spotify = TargetInfo(appName: "Spotify", bundleID: "com.spotify.client", role: "AXButton", label: "Search")
+    private let panel = TargetInfo(appName: "Claude Skydive", bundleID: "dev.claudeskydive.app", role: "AXWindow")
+    private let notes = TargetInfo(appName: "Notes", bundleID: "com.apple.Notes")
+    private var click: ToolCall { call("1", "left_click", ["coordinate": [500, 40]]) }
+
+    @Test func firstCoveredClickYieldsBeforeCheckingFocus() async {
+        let mac = FakeMac()
+        mac.info = panel
+        mac.front = spotify
+        mac.panelHasKeyboard = true
+        mac.onMovePanel = { m in
+            guard !m.panelHasKeyboard else { return false }
+            m.note("move")
+            m.info = m.front!
+            return true
+        }
+        mac.onAim = { $0.note("aim") }
+        let result = await run(mac, [click])
+        #expect(!result[0].isError && mac.log == ["yield", "move", "aim", "leftx1@500,40"])
+    }
+
+    @Test(arguments: ["key", "hold_key", "type"])
+    func approvedKeyboardInputRechecksFocus(_ name: String) async {
+        let original = TargetInfo(appName: "Messages", bundleID: "com.apple.MobileSMS", role: "AXTextField", processID: 3)
+        var restarted = original, secure = original
+        restarted.processID = 5
+        secure.isSecure = true
+        let step = call("1", name, ["text": name == "type" ? "Hi\n" : "Return", "duration": 1])
+        for next in [original, restarted, notes, secure] {
+            let mac = FakeMac()
+            mac.infoFor = { [unowned mac] _ in mac.log.contains { $0.hasPrefix("ask:") } ? next : original }
+            let result = await run(mac, [step, click])
+            #expect(mac.log.first?.hasPrefix("ask:") == true)
+            #expect(result[0].isError == (next != original))
+            if next != original {
+                #expect(result[1].text == BatchRunner.skippedAfterFailure)
+                #expect(mac.log.dropFirst().allSatisfy { $0 == "release" })
+            }
+        }
+    }
+
+    @Test func changedReviewStopsUnapprovedReturn() async {
+        let mac = FakeMac()
+        let plain = TargetInfo(appName: "Notes", bundleID: notes.bundleID, role: "AXButton", label: "Bold", processID: 3)
+        mac.infoFor = { [unowned mac] _ in
+            var t = plain
+            if !mac.log.isEmpty { t.label = "Delete" }
+            mac.note("check")
+            return t
+        }
+        let result = await run(mac, [call("1", "key", ["text": "Return"])])
+        #expect(result[0].isError && !mac.log.contains { $0.hasPrefix("key:") })
+    }
+
+    @Test func keyboardRefusalDistinguishesOurPanelFromBlockedApps() async {
+        for name in ["key", "hold_key", "type"] {
+            let step = call("1", name, ["text": "a", "duration": 1])
+            let mac = FakeMac()
+            mac.info = panel
+            let own = await run(mac, [step])
+            #expect(own[0].isError && own[0].text.contains("Claude Skydive") && !own[0].text.contains("blocked list"))
+            mac.info = TargetInfo(appName: "Passwords", bundleID: "com.apple.Passwords")
+            let blocked = await run(mac, [step])
+            #expect(blocked[0].text == "Passwords has keyboard focus and is on the blocked list. Check which app is in front.")
+            #expect(mac.log.allSatisfy { $0 == "release" })
+        }
+    }
+
+    @Test func takeoverDuringLookupStopsChunkAndFinalDispatch() async {
+        for stream in [true, false] {
+            let mac = FakeMac()
+            mac.infoFor = { [unowned mac] _ in
+                if stream || !mac.log.isEmpty { mac.touch() }
+                mac.note("check")
+                return mac.info
+            }
+            var items: [BatchItem] = stream ? [.typing(id: "1", "Hi")] : []
+            items += [.call(call("1", "type", ["text": "Hi"])), .call(call("2", "type", ["text": "later"]))]
+            let result = await patiently(mac, items)
+            #expect(result.map(\.text) == [BatchRunner.personTookOver, BatchRunner.personTookOver])
+            #expect(mac.log.filter { $0 != "release" } == (stream ? ["check"] : ["check", "check"]))
+        }
+    }
+
+    @Test func failedChunkStopsWithoutReplay() async {
+        for failing in ["Hel", "lo"] {
+            let mac = FakeMac()
+            mac.failOn = "type:" + failing
+            let result = await patiently(mac, [.typing(id: "1", "Hel"), .typing(id: "1", "lo"), .typing(id: "1", "!"),
+                                               .call(call("1", "type", ["text": "Hello!"])), .call(call("2", "type", ["text": "later"]))])
+            #expect(result.map(\.isError) == [true, true])
+            #expect(mac.log.filter { $0 != "release" } == (failing == "Hel" ? ["type:Hel"] : ["type:Hel", "type:lo"]))
+            #expect(result[0].text.contains("Typing failed.") && result[0].text.contains("typed"))
+            #expect(!result[1].text.contains("typed"))
+        }
+    }
+
+    @Test func stoppedStreamReportsPartialOrCompleteTyping() async {
+        for full in ["Hello", "Hello you"] {
+            let mac = FakeMac()
+            mac.onPerform = { [unowned mac] _ in mac.info = spotify }
+            let result = await patiently(mac, [.typing(id: "1", "Hello"), .call(call("1", "type", ["text": .string(full)])), .call(call("2", "type", ["text": "later"]))])
+            let why = result[0].text
+            #expect(result.map(\.isError) == [true, true] && mac.log.filter { $0 != "release" } == ["type:Hello"])
+            #expect(why.contains("already typed") && why.contains("repeat") && why.contains("new picture"))
+            #expect(why.contains(full == "Hello" ? "All the text" : "Some text"))
+            #expect(!why.contains("Hello") && !result[1].text.contains("typed"))
+        }
+    }
+
+    @Test func panelReasonSurvivesKeyboardRechecks() async {
+        let blocked = TargetInfo.stoppedByPanel("A question is open.")
+        for stream in [true, false] {
+            let mac = FakeMac()
+            mac.infoFor = { [unowned mac] _ in
+                defer { mac.note("check") }
+                return mac.log.isEmpty ? mac.info : blocked
+            }
+            var items: [BatchItem] = stream ? [.typing(id: "1", "Hi")] : []
+            items += [.call(call("1", "type", ["text": "Hi!"])), .call(call("2", "type", ["text": "later"]))]
+            let result = await patiently(mac, items)
+            #expect(result[0].isError && result[0].text.contains("A question is open."))
+            #expect(result[0].text.contains("already typed") == stream)
+            #expect(mac.log.filter { $0 != "check" && $0 != "release" } == (stream ? ["type:Hi"] : []))
+        }
+    }
+
+    @Test(arguments: [true, false])
+    func streamedChunksAndRemainderStayInOneProcess(_ secondChunk: Bool) async {
+        let first = TargetInfo(appName: "Notes", bundleID: notes.bundleID, role: "AXTextArea", processID: 3)
+        var restarted = first, secure = first
+        restarted.processID = 4
+        secure.isSecure = true
+        for next in [spotify, restarted, secure] {
+            let mac = FakeMac()
+            mac.info = first
+            mac.onPerform = { [unowned mac] _ in mac.info = next }
+            var items: [BatchItem] = [.typing(id: "1", "Hel")]
+            if secondChunk { items.append(.typing(id: "1", "lo ")) }
+            items += [.call(call("1", "type", ["text": "Hello you"])), .call(call("2", "type", ["text": "later"]))]
+            let result = await patiently(mac, items)
+            #expect(result.map(\.isError) == [true, true])
+            #expect(mac.log.filter { $0 != "release" } == ["type:Hel"])
+            #expect(result[0].text.contains("already typed") && result[0].text.contains("repeat"))
+        }
+    }
+
+    @Test func approvedClickRequiresTheSameControl() async {
+        let send = TargetInfo(appName: "Mail", bundleID: "com.example.mail", role: "AXButton", label: "Send", processID: 3)
+        var ordinary = send, otherRole = send, restarted = send
+        ordinary.label = "Bold"; otherRole.role = "AXLink"; restarted.processID = 4
+        for next in [ordinary, otherRole, restarted] {
+            let mac = FakeMac()
+            mac.info = send
+            mac.onAim = { $0.info = next }
+            let result = await run(mac, [click])
+            #expect(result[0].isError && mac.log == ["ask:Click “Send” in Mail?", "release", "release"])
+        }
+    }
+
+    @Test(arguments: ["left_click", "key", "hold_key", "type", "scroll", "read_controls", "drag source", "drag destination"])
+    func grantStopsTheStepAndBatch(_ kind: String) async {
+        let mac = FakeMac()
+        mac.info = spotify
+        mac.info.needsAccess = true
+        mac.accessAfter = 1
+        let step: ToolCall
+        switch kind {
+        case "read_controls":
+            step = ToolCall(id: "1", name: kind, input: [:])
+            mac.afterAccess = TargetInfo(appName: "Claude", bundleID: "com.anthropic.claudefordesktop")
+        case "key", "hold_key":
+            step = call("1", kind, ["text": "cmd+f", "duration": 1])
+            mac.afterAccess = notes
+        case "type": step = call("1", kind, ["text": "song"])
+        case "scroll": step = call("1", kind, ["scroll_direction": "down", "coordinate": [20, 20]])
+        case "drag source", "drag destination":
+            step = call("1", "left_click_drag", ["start_coordinate": [1, 1], "coordinate": [50, 50]])
+            if kind == "drag destination" {
+                mac.info = TargetInfo(appName: "Notes", bundleID: notes.bundleID, needsAccess: true)
+                mac.afterAccess = spotify
+            }
+        default:
+            step = click
+            mac.afterAccess = TargetInfo(appName: "Spotify", bundleID: spotify.bundleID, role: "AXButton", label: "Play")
+        }
+        mac.onAim = { $0.note("aim") }
+        let app = mac.info.appName
+        var items: [BatchItem] = kind == "type" ? [.typing(id: "1", "so")] : []
+        items += [.call(step), .typing(id: "2", "more"), .call(call("2", "type", ["text": "more"]))]
+        let result = await patiently(mac, items)
+        #expect(result[0].isError && result[0].text.contains("allowed " + app) && result[0].text.contains("new picture"))
+        #expect(result[1].text == BatchRunner.skippedAfterFailure)
+        #expect(mac.log == ["macOS asks:" + app, "done asking", "release", "release"])
+    }
+    @Test func coveredClickResolvesAndReviewsTheExposedControl() async {
+        for label in ["Search", "Delete"] {
+            let mac = FakeMac()
+            mac.front = spotify
+            mac.info = panel
+            mac.answer = false
+            mac.onMovePanel = { mac in
+                mac.note("moved panel")
+                mac.info = mac.front!
+                mac.info.role = "AXButton"
+                mac.info.label = label
+                return true
+            }
+            let result = await run(mac, [click])
+            #expect(mac.log.first == "moved panel")
+            #expect(result[0].isError == (label == "Delete"))
+            #expect(mac.log.contains("leftx1@500,40") == (label == "Search"))
+            #expect(mac.log.contains("ask:Click “Delete” in Spotify?") == (label == "Delete"))
+        }
+    }
+    @Test func coveredClickFailsClosed() async {
+        for exposed in [nil, panel, TargetInfo(), notes, TargetInfo(bundleID: spotify.bundleID), TargetInfo(bundleID: "com.apple.Passwords"),
+                        TargetInfo(bundleID: "com.apple.accessibility.universalAccessAuthWarn", needsAccess: true)] {
+            let mac = FakeMac()
+            mac.front = spotify
+            mac.info = panel
+            mac.onMovePanel = { mac in
+                guard let exposed else { return false }
+                mac.info = exposed
+                return true
+            }
+            let result = await run(mac, [click, click])
+            #expect(result[0].isError && result[1].text == BatchRunner.skippedAfterFailure)
+            #expect(result[0].text.contains("panel") && !result[0].text.contains("blocked list"))
+            #expect(mac.log == ["release", "release"])
+        }
+    }
+    @Test func exposedAppStillNeedsPermissionAndAFreshPicture() async {
+        let mac = FakeMac()
+        mac.info = panel
+        mac.front = spotify
+        mac.onMovePanel = { mac in
+            mac.info = mac.front!
+            mac.info.needsAccess = true
+            return true
+        }
+        let result = await run(mac, [click, click])
+        #expect(result[0].isError && result[0].text.contains("allowed Spotify"))
+        #expect(result[1].text == BatchRunner.skippedAfterFailure)
+        #expect(mac.log == ["macOS asks:Spotify", "done asking", "release", "release"])
+    }
+    @Test func protectedFocusAndMissingTargetsDoNotTriggerPermissionRequests() async {
+        let mac = FakeMac()
+        mac.info = TargetInfo(appName: "Claude", bundleID: "com.anthropic.claudefordesktop", needsAccess: true)
+        let key = await run(mac, [call("1", "key", ["text": "cmd+f"])])
+        #expect(key[0].isError && key[0].text.contains("Claude has keyboard focus"))
+        let read = await run(mac, [ToolCall(id: "1", name: "read_controls", input: [:])])
+        #expect(read[0].isError && read[0].text.contains("front app"))
+        mac.info = TargetInfo(needsAccess: true)
+        let lost = await run(mac, [click])
+        #expect(lost[0].isError && lost[0].text.contains("identify the target"))
+        #expect(mac.log.allSatisfy { $0 == "release" })
+    }
+    @Test func coveredClickChecksFocusAndHitAgainBeforePressing() async {
+        for focusChanged in [true, false] {
+            let mac = FakeMac()
+            mac.front = spotify
+            mac.info = panel
+            mac.onMovePanel = { mac in mac.note("moved panel"); mac.info = mac.front!; return true }
+            let other = notes, own = panel
+            mac.onAim = { mac in
+                if focusChanged { mac.front = other } else { mac.info = own }
+            }
+            let result = await run(mac, [click])
+            #expect(result[0].isError && mac.log == ["moved panel", "release", "release"])
+        }
     }
     @Test func looksAtTheControlAgainOnceLetIn() async {
         let mac = locked(after: 1)
         mac.info.label = "Send"
         mac.answer = false
-        let o = await patiently(mac, [.call(call("1", "left_click", ["coordinate": [1, 1]]))])
-        #expect(o[0].isError && mac.log.prefix(2) == ["macOS asks:Mail", "ask:Click “Send” in Mail?"] && !mac.log.contains("leftx1@1,1"))
+        let first = await run(mac, [click])
+        #expect(first[0].isError && mac.log == ["macOS asks:Mail", "done asking", "release", "release"])
+        let retry = await run(mac, [click])
+        #expect(retry[0].isError && mac.log.contains("ask:Click “Send” in Mail?") && !mac.log.contains("leftx1@500,40"))
     }
     @Test func touchesNothingWithoutAccess() async {
         let mac = locked(after: nil)
@@ -92,6 +362,78 @@ private func checkHistories(_ c: FakeClaude, _ location: SourceLocation = #_sour
         #expect(!mac.log.contains { $0.hasPrefix("left") || $0.hasPrefix("type:") })
         #expect(SafetyPolicy(asksBeforeRiskyActions: false).review(.type("x"), target: mac.info) != .allow)
     }
+    @Test func notNowIsANo() async {
+        let mac = locked(after: 1), began = ContinuousClock.now
+        mac.saysNotNow = true
+        let o = await patiently(mac, [.call(call("1", "left_click", ["coordinate": [1, 1]])), .call(call("2", "left_click", ["coordinate": [2, 2]]))])
+        #expect(o[0].isError && o[0].text.contains("did not allow Claude Skydive to control Mail") && o[1].isError)
+        #expect(mac.log.prefix(2) == ["macOS asks:Mail", "done asking"] && !mac.log.contains { $0.hasPrefix("left") })
+        #expect(ContinuousClock.now - began < .seconds(2))  // no waiting once they have answered
+    }
+    @Test func looksAgainBetweenMovingAndPressing() async {
+        let click = BatchItem.call(call("1", "left_click", ["coordinate": [1, 1]]))
+        let drag = BatchItem.call(call("1", "left_click_drag", ["start_coordinate": [1, 1], "coordinate": [50, 50]]))
+        let here = TargetInfo(appName: "Notes", bundleID: "com.apple.Notes", role: "AXButton", label: "Bold")
+        // What can be under the pointer by the time it gets there.
+        var other = here, locked = here, secret = here, risky = here, blocked = here
+        other.bundleID = "com.example.other"; locked.needsAccess = true; secret.isSecure = true; risky.label = "Delete"; blocked.bundleID = "com.apple.passwords"
+        for item in [click, drag] {
+            for (n, now) in [other, locked, secret, risky, blocked].enumerated() where !(n == 2 || n == 3) || item.isClick {
+                let mac = FakeMac()
+                mac.info = here
+                mac.onAim = { $0.info = now }
+                let o = await patiently(mac, [item, .call(call("2", "left_click", ["coordinate": [2, 2]]))])
+                #expect(o[0].isError && o[0].text == BatchRunner.movedOn && o[1].isError, "\(now)")
+                // Nothing pressed, dragged or asked: it only lets go, once for the failed step and once at the end of the batch.
+                #expect(mac.log == ["release", "release"], "\(now)")
+            }
+            let mac = FakeMac()
+            mac.info = here
+            let o = await patiently(mac, [item])
+            #expect(!o[0].isError && mac.log.count == 1)
+        }
+        // A yes to one button is not a yes to the one that took its place.
+        for (then, presses) in [("Send", true), ("Delete", false)] {
+            let mac = FakeMac()
+            mac.info = here
+            mac.info.label = "Send"
+            mac.onAim = { $0.info.label = then }
+            let o = await patiently(mac, [click])
+            #expect(o[0].isError != presses && mac.log.contains("leftx1@1,1") == presses)
+        }
+    }
+    @Test func aNoIsNotAskedAgain() async {
+        let click = BatchItem.call(call("1", "left_click", ["coordinate": [1, 1]])), refusals = Refusals()
+        let code = Requester(id: "100@1.5", name: "Claude Code"), twin = Requester(id: "200@1.7", name: "Claude Code")
+        func tryIt(_ who: Requester, app: String = "com.example.mail", answer: Bool = false) async -> (ToolOutcome, asked: Bool) {
+            let mac = locked(after: 0)
+            mac.info.bundleID = app
+            mac.saysNotNow = !answer
+            let o = await patiently(mac, [click], refusals: refusals, requester: who)
+            return (o[0], mac.log.contains("macOS asks:Mail"))
+        }
+        #expect(await tryIt(code).asked)
+        for _ in 0..<8 {  // a client that keeps trying
+            let again = await tryIt(code)
+            #expect(!again.asked && again.0.isError && again.0.text.contains("Let It Ask Again"))
+        }
+        #expect(await tryIt(code, app: "com.example.other").asked)  // another app is another question
+        let other = await tryIt(twin, answer: true)  // same name, someone else
+        #expect(other.asked && other.0.isError && other.0.text.contains("allowed Mail"))
+        #expect(await tryIt(.person, answer: true).asked)
+        refusals.lift(Refusal(requester: code, app: TargetInfo(appName: "Mail", bundleID: "com.example.mail")))
+        let lifted = await tryIt(code, answer: true)
+        #expect(lifted.asked && lifted.0.isError && lifted.0.text.contains("allowed Mail"))
+        #expect(!refusals.contains(Refusal(requester: code, app: TargetInfo(bundleID: "com.example.mail"))))
+    }
+    @Test func noAnswerIsNotAskedAgainEither() async {
+        let click = BatchItem.call(call("1", "left_click", ["coordinate": [1, 1]])), refusals = Refusals(), who = Requester(id: "1", name: "X")
+        for asked in [true, false] {
+            let mac = locked(after: nil)
+            let o = await patiently(mac, [click], patience: .milliseconds(200), refusals: refusals, requester: who)
+            #expect(o[0].isError && mac.log.contains("macOS asks:Mail") == asked)
+        }
+    }
     @Test func stopEndsTheWaitForAccess() async {
         let mac = locked(after: nil), began = ContinuousClock.now
         let (s, c) = AsyncStream<BatchItem>.makeStream()
@@ -102,6 +444,7 @@ private func checkHistories(_ c: FakeClaude, _ location: SourceLocation = #_sour
         try? await Task.sleep(for: .milliseconds(200))
         await r.halt("Stopped.")
         #expect(await o[0].text == "Stopped." && ContinuousClock.now - began < .seconds(2))
+        #expect(mac.log.contains("done asking"))  // or the card would stay on screen
     }
     @Test func holdsStillWhileEscCannotReachIt() async {
         let click = BatchItem.call(call("1", "left_click", ["coordinate": [1, 1]])), open = BatchItem.call(ToolCall(id: "2", name: "open", input: ["target": "Notes"]))
@@ -178,11 +521,147 @@ private func checkHistories(_ c: FakeClaude, _ location: SourceLocation = #_sour
         let o = await run(mac, [own("1", "open", ["target": "Notes"]), own("2", "draw", ["shapes": [["kind": "circle", "at": [5, 5]]]]), own("3", "read_controls", [:]),
                                 own("4", "switch_display", ["display": 2]), own("5", "ask_person", ["question": "OK?"]), own("6", "nope", [:])])
         #expect(o.map(\.isError) == [false, false, false, false, false, true])
-        #expect(o[2].text.contains("Button") && mac.log.prefix(4) == ["open:Notes", "draw:1", "display:2", "ask:OK?"])
+        #expect(o[2].text.contains("Button") && mac.log.prefix(5) == ["open:Notes", "draw:1", "outline", "display:2", "ask:OK?"])
     }
 }
 
 @Suite struct Flights {
+    enum AfterStep: CaseIterable, Sendable { case pictureFailure, mixedOutcomes, stopInCapture, stopWaiting, imageAfterStop }
+
+    @Test(arguments: AfterStep.allCases)
+    func keepsToolResultsAcrossPictureInterruptions(_ mode: AfterStep) async throws {
+        let mac = FakeMac(), events = Events()
+        let fails = mode == .pictureFailure || mode == .mixedOutcomes
+        var calls = [C.computer("a", "left_click", ["coordinate": [1, 1]])]
+        if mode == .mixedOutcomes {
+            mac.failOn = "leftx1@2,2"
+            calls += [C.computer("b", "left_click", ["coordinate": [2, 2]]), C.computer("c", "key", ["text": "Return"])]
+        }
+        mac.onWaitForHandsOff = { [unowned mac] in
+            guard mode == .stopWaiting, mac.log.contains("leftx1@1,1"), !mac.log.contains("paused") else { return }
+            mac.note("paused")
+            try? await Task.sleep(for: .seconds(3))
+        }
+        mac.onSettledPicture = { [unowned mac] in
+            if fails { throw ActionError.failed("Picture failed.") }
+            try Task.checkCancellation()
+            mac.note("paused")
+            do { try await Task.sleep(for: .seconds(3)) }
+            catch { if mode != .imageAfterStop { throw error } }
+        }
+        let client = C([C.reply(calls), C.reply([C.text("Ready.")])])
+        let f = Flight(client: client, cockpit: mac) { events.add($0) }
+        await f.submit("Start")
+        if !fails {
+            let deadline = ContinuousClock.now + .seconds(2)
+            while !mac.log.contains("paused") && ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(1)) }
+            try #require(mac.log.contains("paused"))
+            await f.stop()
+        }
+        await f.waitUntilIdle()
+        #expect(events.ending == (fails ? .failed("Picture failed.") : .stopped))
+        #expect(client.requests.count == 1)
+        await f.submit("Continue")
+        await f.waitUntilIdle()
+        try #require(client.requests.count == 2)
+        checkHistories(client)
+        let messages = try #require(client.requests[1].body["messages"]?.array)
+        #expect(messages.last?["content"]?.array?.last?["text"] == "The person says: Continue")
+        #expect(messages.last?["content"]?.array?.first?["type"] == "image")
+        if mode == .stopWaiting { #expect(!mac.log.contains("look settled")) }
+        #expect(mac.log.filter { $0.hasPrefix("left") || $0.hasPrefix("key:") } ==
+                (mode == .mixedOutcomes ? ["leftx1@1,1", "leftx1@2,2"] : ["leftx1@1,1"]))
+        try #require(messages.count == 4)
+        let results = try #require(messages[2]["content"]?.array)
+        #expect(results.compactMap { $0["tool_use_id"]?.string } == (mode == .mixedOutcomes ? ["a", "b", "c"] : ["a"]))
+        #expect(results.map { $0["is_error"] == true } == (mode == .mixedOutcomes ? [false, true, true] : [false]))
+        #expect(results.compactMap { $0["content"]?.array?.first?["text"]?.string } ==
+                (mode == .mixedOutcomes ? ["OK", "It broke.", BatchRunner.skippedAfterFailure] : ["OK"]))
+        let images = results.flatMap { $0["content"]?.array ?? [] }.filter { $0["type"] == "image" }
+        #expect(images == (mode == .imageAfterStop ? [Flight.image(Data("jpeg2".utf8))] : []))
+    }
+
+    @Test(arguments: ["follow-up", "after another result", "disconnect", "disconnect after close", "truncated"])
+    func warnsWhenTypingWouldBeMissingFromHistory(_ interruption: String) async throws {
+        let steer = interruption == "follow-up" || interruption == "after another result"
+        let closed = interruption == "disconnect after close"
+        let mac = FakeMac(), events = Events()
+        let (signal, resume) = AsyncStream<Void>.makeStream()
+        // Bound a regression where the expected input never reaches the fake.
+        let timeout = Task { try await Task.sleep(for: .seconds(3)); resume.finish() }
+        defer { timeout.cancel() }
+        let typing = C.computer("t", "type", ["text": "Hello"], pieces: 1)
+        var stream = [C.start]
+        if interruption == "after another result" { stream += C.events(C.computer("a", "screenshot", [:]), 0) }
+        if closed {
+            stream += C.events(typing, 1) + C.events(C.computer("b", "cursor_position", [:]), 2)
+        } else {
+            // Leave both the JSON and the tool block open. The first chunk has returned by the second.
+            stream += C.events((typing.0, [["type": "input_json_delta", "partial_json": "{\"text\":\"Hel"],
+                                          ["type": "input_json_delta", "partial_json": "lo"]]), 1).dropLast()
+        }
+        stream.append(.waitFor(signal))
+        if interruption.hasPrefix("disconnect") { stream.append(.fail(.network("offline"))) }
+        let client = C([stream, C.reply([C.text("Ready.")])])
+        let f = Flight(client: client, cockpit: mac) { events.add($0) }
+        mac.onPerform = { action in
+            guard action == (closed ? "cursorPosition" : "type:lo") else { return }
+            if steer { await f.submit("Change course") }
+            resume.finish()
+        }
+        await f.submit("Start")
+        await f.waitUntilIdle()
+        if !steer {
+            #expect(client.requests.count == 1 && mac.pictures == 1)
+            if case .failed = events.ending {} else { Issue.record("Interrupted typing reported success") }
+            await f.submit("Change course")
+            await f.waitUntilIdle()
+        }
+        checkHistories(client)
+        try #require(client.requests.count == 2)
+        let last = try #require(client.requests[1].body["messages"]?.array?.last?["content"]?.array)
+        let parts = last.flatMap { $0["content"]?.array ?? [$0] }
+        #expect(parts.contains(Flight.image(Data("jpeg2".utf8))))
+        #expect(last.compactMap { $0["tool_use_id"]?.string } == (interruption == "after another result" ? ["a"] : []))
+        #expect(last.last?["text"] == "The person says: Change course")
+        let notices = last.compactMap { $0["text"]?.string }.filter { $0.contains("typed") }
+        #expect(notices.count == 1 && notices[0].contains("repeat") && notices[0].contains("new picture"))
+        #expect(!notices.contains { $0.contains("Hel") || $0.contains("person says") })
+        #expect(mac.log.filter { $0.hasPrefix("type:") } == (closed ? ["type:Hello"] : ["type:Hel", "type:lo"]))
+        await f.submit("Next")
+        await f.waitUntilIdle()
+        let next = try #require(client.requests.last?.body["messages"]?.array?.last?["content"]?.array)
+        #expect(!next.contains { $0["text"]?.string?.contains("typed") == true })
+    }
+
+    @Test func takeoverAfterTypingKeepsTheWarningAndFreshPicture() async throws {
+        let mac = FakeMac()
+        mac.onPerform = { [unowned mac] _ in mac.touch() }
+        let typing = C.computer("a", "type", ["text": "Hello"], pieces: 1)
+        let claude = FakeClaude([C.reply([typing]), C.reply([C.text("Stopped.")])])
+        let (_, events) = await fly(claude, mac)
+        let content = try #require(claude.requests.last?.body["messages"]?.array?.last?["content"]?.array)
+        let why = try #require(content.first?["content"]?.array?.first?["text"]?.string)
+        #expect(why.contains("already typed") && why.contains("repeat") && why.contains("mouse or keyboard"))
+        #expect(content.first?["is_error"] == true && content.last?["type"] == "image")
+        #expect(events.all.contains(.status("You’ve got the mouse")))
+        #expect(mac.log.filter { $0.hasPrefix("type:") } == ["type:Hello"])
+    }
+
+    @Test func grantSendsANewPictureBeforeRetrying() async {
+        let key = C.computer("a", "key", ["text": "cmd+f"])
+        let mac = FakeMac()
+        mac.info.needsAccess = true
+        let claude = FakeClaude([C.reply([key, C.computer("b", "type", ["text": "stale"])]),
+                                 C.reply([C.computer("c", "type", ["text": "fresh"])]), C.reply([C.text("Done.")])])
+        _ = await fly(claude, mac)
+        checkHistories(claude)
+        let content = claude.requests[1].body["messages"]!.array!.last!["content"]!.array!
+        #expect(content[0]["is_error"] == true && content[1]["is_error"] == true && content.last?["type"] == "image")
+        #expect(mac.log.prefix(6) == ["look", "macOS asks:Notes", "done asking", "release", "release", "look settled"])
+        #expect(mac.log.filter { $0.hasPrefix("type:") }.map { $0.dropFirst(5) }.joined() == "fresh")
+    }
+
     @Test func actsBeforeTheReplyIsFinished() async throws {
         // The reply takes 600 ms in all, but its first click is complete almost at once.
         let blocks = [C.computer("a", "left_click", ["coordinate": [1, 1]]), C.computer("b", "type", ["text": "hi"]), C.computer("c", "key", ["text": "Return"])]
@@ -338,8 +817,9 @@ private func checkHistories(_ c: FakeClaude, _ location: SourceLocation = #_sour
 }
 
 @Suite struct MCP {
-    func session(_ mac: FakeMac, allow: Bool = true, asked: Events = Events()) -> MCPSession {
-        MCPSession(cockpit: mac, policy: { SafetyPolicy() }, hooks: .init(authorize: { asked.add(.say($0)); return allow }, status: { _ in }))
+    func session(_ mac: FakeMac, _ welcome: MCPSession.Welcome = .allowed, asked: Events = Events(), id: String = "1", refusals: Refusals = Refusals()) -> MCPSession {
+        MCPSession(id: id, cockpit: mac, policy: { SafetyPolicy() }, refusals: refusals,
+                   hooks: .init(authorize: { asked.add(.say($0.name)); return welcome }, status: { _ in }))
     }
     func ask(_ s: MCPSession, _ method: String, _ params: JSONValue = [:]) async throws -> JSONValue {
         let line = String(decoding: try (["jsonrpc": "2.0", "id": 1, "method": .string(method), "params": params] as JSONValue).encoded(), as: UTF8.self)
@@ -347,6 +827,74 @@ private func checkHistories(_ c: FakeClaude, _ location: SourceLocation = #_sour
     }
     func call(_ s: MCPSession, _ name: String, _ args: JSONValue = [:]) async throws -> JSONValue {
         try #require(try await ask(s, "tools/call", ["name": .string(name), "arguments": args])["result"])
+    }
+
+    @Test func failedPictureKeepsResultsAndRequiresANewLook() async throws {
+        let mac = FakeMac(), s = session(mac)
+        _ = try await call(s, "look")
+        mac.onSettledPicture = { throw ActionError.failed("No picture") }
+        let steps: JSONValue = ["steps": [["action": "zoom", "region": [1, 1, 10, 10]],
+                                          ["action": "left_click", "coordinate": [2, 2]]]]
+        let result = try await call(s, "act", steps)
+        let content = try #require(result["content"]?.array)
+        let text = try #require(content.first?["text"]?.string)
+        #expect(result["isError"] == true && content.count == 1)
+        #expect(text.hasPrefix("1. zoom: OK\n2. left_click: OK\n") && text.contains("No picture"))
+        #expect(text.contains("Do not replay") && text.contains("look") && !text.contains("Now:"))
+        let before = mac.log
+        #expect(before.last == "release")
+        let again = try await call(s, "act", steps)
+        #expect(again["isError"] == true && again["content"]?.array?.first?["text"]?.string?.contains("Call look first") == true)
+        #expect(mac.log == before)
+        mac.onSettledPicture = nil
+        _ = try await call(s, "look")
+        let next = try await call(s, "act", ["steps": [["action": "key", "text": "a"]]])
+        #expect(next["isError"] == nil && next["content"]?.array?.last?["type"] == "image")
+        #expect(mac.log.filter { $0.hasPrefix("left") || $0 == "zoom" } == ["zoom", "leftx1@2,2"])
+    }
+
+    @Test func failedPicturePreservesTypingFailureAndSkippedStep() async throws {
+        let mac = FakeMac(), s = session(mac)
+        _ = try await call(s, "look")
+        mac.failOn = "type:example"
+        mac.onSettledPicture = { throw ActionError.failed("No picture") }
+        let result = try await call(s, "act", ["steps": [["action": "left_click", "coordinate": [1, 1]],
+                                                         ["action": "type", "text": "example"], ["action": "key", "text": "Return"]]])
+        let text = try #require(result["content"]?.array?.first?["text"]?.string)
+        #expect(result["isError"] == true && result["content"]?.array?.count == 1)
+        #expect(text.hasPrefix("1. left_click: OK\n2. type: Typing failed.") && text.contains("may already have been typed"))
+        #expect(text.contains("\n3. key: " + BatchRunner.skippedAfterFailure) && text.contains("No picture"))
+        #expect(!text.contains("example") && !mac.log.contains("key:Returnx1"))
+        #expect(mac.log.filter { $0.hasPrefix("type:") } == ["type:example"])
+    }
+
+    @Test func stopDuringFinalPictureWithholdsItAndRequiresApprovalAgain() async throws {
+        let mac = FakeMac(), asked = Events()
+        let s = session(mac, asked: asked)
+        _ = try await call(s, "look")
+        mac.onSettledPicture = { [unowned s] in await s.stop() }
+        let steps: JSONValue = ["steps": [["action": "left_click", "coordinate": [1, 1]]]]
+        let result = try await call(s, "act", steps)
+        #expect(result["isError"] == true && result["content"]?.array?.count == 1)
+        #expect(result["content"]?.array?.first?["text"] == "1. left_click: OK")
+        let again = try await call(s, "act", steps)
+        #expect(asked.all.count == 2 && again["content"]?.array?.first?["text"]?.string?.contains("Call look first") == true)
+        #expect(mac.log.filter { $0.hasPrefix("left") } == ["leftx1@1,1"])
+    }
+
+    @Test func warnsOnlyIfOnePieceTypingReachedDelivery() async throws {
+        for secure in [true, false] {
+            let mac = FakeMac(), s = session(mac)
+            mac.info.isSecure = secure
+            mac.failOn = "type:example"
+            _ = try await call(s, "look")
+            let result = try await call(s, "act", ["steps": [["action": "type", "text": "example"], ["action": "key", "text": "Return"]]])
+            let text = try #require(result["content"]?.array?.first?["text"]?.string)
+            #expect(result["isError"] == true && result["content"]?.array?.last?["type"] == "image")
+            #expect(mac.log.contains("type:example") == !secure && !mac.log.contains("key:Returnx1"))
+            #expect(text.contains("repeat") == !secure && !text.contains("example"))
+            if !secure { #expect(text.contains("Typing failed.") && text.contains("may") && text.contains("typed") && text.contains("new picture")) }
+        }
     }
 
     @Test func shakesHands() async throws {
@@ -372,9 +920,36 @@ private func checkHistories(_ c: FakeClaude, _ location: SourceLocation = #_sour
         #expect(asked.all.count == 2)
     }
     @Test func aNoMeansNothingIsSeen() async throws {
-        let mac = FakeMac(), s = session(mac, allow: false)
+        let mac = FakeMac(), s = session(mac, .refused)
         let r = try await call(s, "look")
         #expect(r["isError"] == true && mac.log.isEmpty && !r["content"]!.array!.contains { $0["type"] == "image" })
+    }
+    @Test func aNoFollowsThemWhenTheyReconnect() async throws {
+        let refusals = Refusals(), asked = Events()
+        func knock(_ id: String, _ answer: MCPSession.Welcome) async throws -> Bool {  // each time a new connection with the same name
+            let s = session(FakeMac(), answer, asked: asked, id: id, refusals: refusals)
+            _ = try await ask(s, "initialize", ["clientInfo": ["name": "claude-code"]])
+            return try await call(s, "look")["isError"] == nil
+        }
+        #expect(try await knock("100@1", .refused) == false && asked.all.count == 1)
+        for _ in 0..<5 { #expect(try await knock("100@1", .allowed) == false && asked.all.count == 1) }
+        #expect(try await knock("200@1", .allowed) && asked.all.count == 2)  // the same name, someone else
+        refusals.lift(Refusal(requester: Requester(id: "100@1", name: "")))
+        #expect(try await knock("100@1", .allowed) && asked.all.count == 3)
+        // Not being asked at all is not a no.
+        #expect(try await knock("300@1", .busy) == false)
+        #expect(try await knock("300@1", .allowed))
+    }
+    @Test func grantReturnsAFreshPictureBeforeAnotherAction() async throws {
+        let mac = FakeMac(), s = session(mac)
+        mac.info.needsAccess = true
+        _ = try await call(s, "look")
+        let steps: JSONValue = ["steps": [["action": "read_controls"], ["action": "key", "text": "Return"]]]
+        let r = try await call(s, "act", steps)
+        #expect(r["isError"] == true && r["content"]?.array?.last?["type"] == "image")
+        #expect(mac.log == ["look", "macOS asks:Notes", "done asking", "release", "release", "look settled"])
+        let retry = try await call(s, "act", steps)
+        #expect(retry["isError"] == nil && mac.log.suffix(3) == ["outline", "key:Returnx1", "look settled"])
     }
     @Test func actsAndReturnsANewPicture() async throws {
         let mac = FakeMac(), s = session(mac)
@@ -387,3 +962,5 @@ private func checkHistories(_ c: FakeClaude, _ location: SourceLocation = #_sour
         #expect(bad["isError"] == true && bad["content"]!.array![0]["text"]!.string!.contains("Not executed"))
     }
 }
+
+private extension BatchItem { var isClick: Bool { if case .call(let c) = self { return c.name == "left_click" }; return false } }

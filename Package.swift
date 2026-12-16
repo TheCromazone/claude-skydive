@@ -20,6 +20,6 @@ let package = Package(
         // A harmless window with buttons and fields, used to test the real engine end to end.
         .executableTarget(name: "SkydivePlayground", swiftSettings: [.swiftLanguageMode(.v5)]),
         .testTarget(name: "SkydiveCoreTests", dependencies: ["SkydiveCore"]),
-        .testTarget(name: "SkydiveMacTests", dependencies: ["SkydiveMac", "skydive-mcp"], swiftSettings: [.swiftLanguageMode(.v5)]),
+        .testTarget(name: "SkydiveMacTests", dependencies: ["SkydiveMac", "skydive-mcp", "SkydivePlayground"], swiftSettings: [.swiftLanguageMode(.v5)]),
     ]
 )

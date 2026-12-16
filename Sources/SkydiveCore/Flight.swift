@@ -24,11 +24,13 @@ public actor Flight {
     private let cockpit: any Cockpit
     private let emit: @Sendable (FlightEvent) -> Void
     private var config: FlightConfig
+    private let refusals: Refusals
 
     private var history: [JSONValue] = []
     private var pictures = 0
     private var recap: [String] = []
     private var pendingText: [String] = []
+    private var pendingTypingNotice: String?
     private var loop: Task<Void, Never>?
     private var reader: Task<MessageAssembler, any Error>?
     private var runner: BatchRunner?
@@ -40,8 +42,8 @@ public actor Flight {
     static let steered = "Not executed: the person sent a new message. Read it before going on."
 
     public init(client: any ModelClient, cockpit: any Cockpit, config: FlightConfig = FlightConfig(),
-                emit: @escaping @Sendable (FlightEvent) -> Void) {
-        self.client = client; self.cockpit = cockpit; self.config = config; self.emit = emit
+                refusals: Refusals = Refusals(), emit: @escaping @Sendable (FlightEvent) -> Void) {
+        self.client = client; self.cockpit = cockpit; self.config = config; self.refusals = refusals; self.emit = emit
     }
 
     public var isBusy: Bool { loop != nil }
@@ -57,7 +59,7 @@ public actor Flight {
         else if !sameConversation { pictures = .max }  // after the current request
     }
 
-    public func reset() async { await stop(); history = []; pictures = 0; recap = []; total = TokenUsage() }
+    public func reset() async { await stop(); history = []; pictures = 0; recap = []; pendingTypingNotice = nil; total = TokenUsage() }
 
     private func startFresh() { history = []; pictures = 0 }
 
@@ -136,6 +138,11 @@ public actor Flight {
                 startFresh()
                 return .finished("Claude can’t help with that one.")
             }
+            if pendingTypingNotice != nil, pendingText.isEmpty {
+                // A stream can end without a final tool block or a transport error.
+                appendResults(turn.outcomes, snapshot: nil)
+                return .failed("The reply ended during typing. Check the app before trying again.")
+            }
             let words = Self.words(in: content)
             if turn.outcomes.isEmpty && pendingText.isEmpty {
                 remember(words)
@@ -144,7 +151,14 @@ public actor Flight {
 
             emit(.status(turn.handsOn ? "You’ve got the mouse" : "Looking"))
             await cockpit.waitForHandsOff()
-            snapshot = try await cockpit.snapshot(settled: true)
+            do {
+                if stopping { throw CancellationError() }
+                snapshot = try await cockpit.snapshot(settled: true)
+            } catch {
+                // The assistant's tool calls are already in history. Keep their actual results even without a new picture.
+                appendResults(turn.outcomes, snapshot: nil)
+                throw error
+            }
             if turn.outcomes.isEmpty { appendPerson(with: snapshot) }
             else { appendResults(turn.outcomes, snapshot: snapshot) }
         }
@@ -160,7 +174,7 @@ public actor Flight {
     /// One reply. Its actions run while it streams.
     private func think(about snapshot: Snapshot) async throws -> Turn {
         let emit = self.emit
-        let runner = BatchRunner(cockpit: cockpit, policy: config.policy, snapshot: snapshot) { emit(.status($0)) }
+        let runner = BatchRunner(cockpit: cockpit, policy: config.policy, snapshot: snapshot, refusals: refusals) { emit(.status($0)) }
         self.runner = runner
         let (items, feed) = AsyncStream<BatchItem>.makeStream()
         let actions = Task { await runner.run(items) }
@@ -170,14 +184,16 @@ public actor Flight {
         let message: MessageAssembler
         do { message = try await readWithRetries(request, feed: feed) }
         catch {
-            feed.finish()
             await runner.halt("Not executed: the connection to Claude was lost.")
+            feed.finish()
             _ = await actions.value
+            pendingTypingNotice = await runner.unreportedTyping(discardingResults: true)
             throw error
         }
         feed.finish()
         let outcomes = await actions.value
-        let handsOn = outcomes.contains { $0.text == BatchRunner.personTookOver }
+        pendingTypingNotice = await runner.unreportedTyping(discardingResults: false)
+        let handsOn = outcomes.contains { $0.personTookOver }
         return Turn(message: message, outcomes: outcomes, firstActionAt: await runner.firstActionAt, handsOn: handsOn)
     }
 
@@ -226,7 +242,7 @@ public actor Flight {
             text += "\nEarlier in this session: " + recap.suffix(8).joined(separator: " | ")
         }
         content.append(["type": "text", "text": .string(text)])
-        content += takePendingText()
+        content += takePendingText(withPicture: true)
         pictures += 1
         history.append(["role": "user", "content": .array(content)])
     }
@@ -245,7 +261,7 @@ public actor Flight {
             content.append(result)
         }
         if outcomes.last?.isError == true, let snapshot { content += view(of: snapshot) }
-        content += takePendingText()
+        content += takePendingText(withPicture: snapshot != nil)
         history.append(["role": "user", "content": .array(content)])
     }
 
@@ -254,10 +270,16 @@ public actor Flight {
         return [["type": "text", "text": .string("Now: " + snapshot.caption)], Self.image(snapshot.jpeg)]
     }
 
-    private func takePendingText() -> [JSONValue] {
+    private func takePendingText(withPicture: Bool) -> [JSONValue] {
         defer { pendingText = [] }
+        var blocks: [JSONValue] = []
+        if withPicture, let notice = pendingTypingNotice {
+            blocks.append(["type": "text", "text": .string(notice)])
+            pendingTypingNotice = nil
+        }
         recap += pendingText.map { "person: " + $0.prefix(200) }
-        return pendingText.map { ["type": "text", "text": .string("The person says: " + $0)] }
+        blocks += pendingText.map { ["type": "text", "text": .string("The person says: " + $0)] }
+        return blocks
     }
 
     private func remember(_ words: String) { if !words.isEmpty { recap.append("you: " + words.prefix(200)) } }

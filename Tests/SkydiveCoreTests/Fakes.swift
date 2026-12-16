@@ -14,19 +14,34 @@ final class FakeMac: Cockpit, @unchecked Sendable {
     var failOn: String?
     var delay: Duration = .zero
     var onPerform: (@Sendable (String) async -> Void)?
+    var onSettledPicture: (@Sendable () async throws -> Void)?
+    var onWaitForHandsOff: (@Sendable () async -> Void)?
     var pictures = 0
 
     /// How many checks it takes until the person has answered macOS. nil: they never do.
     var accessAfter: Int? = 0
+    var afterAccess: TargetInfo?
     private var _checks = 0
-    func hasAccess(to app: TargetInfo) async -> Bool {
+    var saysNotNow = false
+    func access(to app: TargetInfo) async -> AccessAnswer {
         let n = lock.withLock { () -> Int in _checks += 1; return _checks }
-        guard let accessAfter, n > accessAfter else { return false }
-        info.needsAccess = false
+        guard let accessAfter, n > accessAfter else { return .waiting }
+        if saysNotNow { return .declined }
+        if let afterAccess { info = afterAccess } else { info.needsAccess = false }
+        return .allowed
+    }
+    func doneAsking() async { note("done asking") }
+    func requestAccess(to app: TargetInfo) async { note("macOS asks:\(app.appName)") }
+    var front: TargetInfo?
+    func frontTarget() async -> TargetInfo { front ?? info }
+    var panelHasKeyboard = false
+    func preparePanel(clearOf p: Point, on snapshot: Snapshot) async -> Bool {
+        if panelHasKeyboard { note("yield"); panelHasKeyboard = false }
         return true
     }
-    func requestAccess(to app: TargetInfo) async { note("macOS asks:\(app.appName)") }
-    func frontTarget() async -> TargetInfo { info }
+    func focusedFrontTarget() async -> TargetInfo { panelHasKeyboard ? TargetInfo() : await frontTarget() }
+    var onMovePanel: (@Sendable (FakeMac) -> Bool)?
+    func movePanel(clearOf p: Point, on snapshot: Snapshot) async -> Bool { onMovePanel?(self) ?? false }
 
     /// How many checks it takes until no password field has focus. nil: it keeps focus.
     var hiddenFor: Int? = 0
@@ -36,32 +51,72 @@ final class FakeMac: Cockpit, @unchecked Sendable {
         return hiddenFor.map { n <= $0 } ?? true
     }
 
-    func touch() { lock.withLock { _hands += 1 } }
+    /// As on the real Mac: what the person does while nobody watches is not counted, but that the watch ended is.
+    private var _watching = true, _lapses = 0
+    private var _unwatched: [String] = []
+    var isWatching: Bool { lock.withLock { _watching } }
+    /// What was done to the Mac while nobody watched for the person.
+    var unwatched: [String] { lock.withLock { _unwatched } }
+    func touch() { lock.withLock { if _watching { _hands += 1 } } }
+    func watch() { lock.withLock { _watching = true } }
+    func stopWatching() { lock.withLock { _watching = false; _hands += 1; _lapses += 1 } }
+    func startWatching() async { watch() }
+    func watchMark() async -> Int? { lock.withLock { _watching ? _lapses : nil } }
+    private func act(_ s: String) { note(s); lock.withLock { if !_watching { _unwatched.append(s) } } }
+    /// Each runs once, at the start of the next review, zoom or question.
+    var onReview: (@Sendable () async -> Void)?
+    var onZoom: (@Sendable () async -> Void)?
+    var onApprove: (@Sendable () async -> Void)?
 
     func snapshot(settled: Bool) async throws -> Snapshot {
         let n = lock.withLock { () -> Int in pictures += 1; return pictures }
         note("look\(settled ? " settled" : "")")
-        return Snapshot(jpeg: Data("jpeg\(n)".utf8), mapper: DisplayMapper(image: Size(1000, 600), display: Rect(0, 0, 2000, 1200)), appName: info.appName)
+        let watch = await watchMark()
+        if settled { try await onSettledPicture?() }
+        return Snapshot(jpeg: Data("jpeg\(n)".utf8), mapper: DisplayMapper(image: Size(1000, 600), display: Rect(0, 0, 2000, 1200)), appName: info.appName, watch: watch)
     }
-    func zoom(_ region: Rect, on snapshot: Snapshot) async throws -> Data { note("zoom"); return Data("zoom".utf8) }
-    func target(of action: ComputerAction, on snapshot: Snapshot) async -> TargetInfo { infoFor?(action) ?? info }
+    func zoom(_ region: Rect, on snapshot: Snapshot) async throws -> Data {
+        note("zoom")
+        let now = onZoom; onZoom = nil
+        await now?()
+        return Data("zoom".utf8)
+    }
+    func target(of action: ComputerAction, on snapshot: Snapshot) async -> TargetInfo {
+        let now = onReview; onReview = nil
+        await now?()
+        return infoFor?(action) ?? info
+    }
+    /// Runs when the pointer arrives, before the button goes down.
+    var onAim: (@Sendable (FakeMac) -> Void)?
+    func aim(at p: Point, on snapshot: Snapshot) async throws { onAim?(self) }
     func perform(_ action: ComputerAction, on snapshot: Snapshot) async throws -> String {
         let s = Self.describe(action)
-        note(s)
+        act(s)
         if delay > .zero { try await Task.sleep(for: delay) }
         await onPerform?(s)
         if s == failOn { throw ActionError.failed("It broke.") }
         return "OK"
     }
-    func type(_ text: String) async throws { note("type:\(text)"); await onPerform?("type:\(text)") }
+    func type(_ text: String) async throws {
+        let s = "type:\(text)"
+        act(s)
+        await onPerform?(s)
+        if s == failOn { throw ActionError.failed("Typing failed.") }
+    }
     func releaseEverything() async { note("release") }
     func draw(_ drawing: Drawing, on snapshot: Snapshot) async { note("draw:\(drawing.shapes.count)") }
-    func open(_ what: String) async throws -> String { note("open:\(what)"); return "\(what) is in front." }
-    func outline(on snapshot: Snapshot) async -> String { "Button [1, 2] \"OK\"" }
-    func switchDisplay(to index: Int) async throws { note("display:\(index)") }
-    func approve(_ request: ApprovalRequest) async -> Bool { note("ask:\(request.question)"); return answer }
+    func open(_ what: String) async throws -> String { act("open:\(what)"); return "\(what) is in front." }
+    func outline(on snapshot: Snapshot) async -> String { note("outline"); return "Button [1, 2] \"OK\"" }
+    var onSwitch: (@Sendable () async throws -> Void)?
+    func switchDisplay(to index: Int) async throws { note("display:\(index)"); try await onSwitch?() }
+    func approve(_ request: ApprovalRequest) async -> Bool {
+        note("ask:\(request.question)")
+        let now = onApprove; onApprove = nil
+        await now?()
+        return answer
+    }
     func handsOnCount() async -> Int { lock.withLock { _hands } }
-    func waitForHandsOff() async {}
+    func waitForHandsOff() async { watch(); await onWaitForHandsOff?() }
 
     static func describe(_ a: ComputerAction) -> String {
         switch a {
@@ -78,6 +133,7 @@ final class FakeClaude: ModelClient, @unchecked Sendable {
     enum Step: Sendable {
         case event(JSONValue)
         case pause(Duration)
+        case waitFor(AsyncStream<Void>)
         case fail(ModelError)
         case hang
     }
@@ -98,6 +154,7 @@ final class FakeClaude: ModelClient, @unchecked Sendable {
                         switch s {
                         case .event(let e): c.yield(e)
                         case .pause(let d): try await Task.sleep(for: d)
+                        case .waitFor(let signal): for await _ in signal { break }
                         case .fail(let e): c.finish(throwing: e); return
                         case .hang: try await Task.sleep(for: .seconds(60))
                         }

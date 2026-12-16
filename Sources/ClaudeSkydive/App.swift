@@ -9,6 +9,52 @@ import SwiftUI
     private var item: NSStatusItem!
     private var settings: NSWindow?
     private var setup: NSWindow?
+    /// The app the person was in before ours.
+    private var before: NSRunningApplication?
+
+    func applicationWillFinishLaunching(_ n: Notification) {
+        func remember(_ a: NSRunningApplication?) { if let a, a != .current { before = a } }
+        remember(NSWorkspace.shared.frontmostApplication)
+        NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main) { n in
+            let a = n.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            MainActor.assumeIsolated { remember(a) }
+        }
+        NSApp.mainMenu = mainMenu()
+    }
+
+    /// Hands the Mac back to the app the person was in, so Claude never works on our own windows.
+    private func giveWay() {
+        guard NSApp.isActive else { return }
+        guard let before, !before.isTerminated else { return NSApp.deactivate() }
+        NSApp.yieldActivation(to: before)
+        before.activate(from: .current)
+    }
+
+    private func mainMenu() -> NSMenu {
+        func menu(_ title: String, _ items: [NSMenuItem]) -> NSMenuItem {
+            let m = NSMenu(title: title), holder = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            items.forEach(m.addItem)
+            holder.submenu = m
+            return holder
+        }
+        func item(_ title: String, _ action: Selector, _ key: String = "", mine: Bool = false) -> NSMenuItem {
+            let i = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            if mine { i.target = self }
+            return i
+        }
+        let all = NSMenu()
+        all.addItem(menu("Claude Skydive", [
+            item("About Claude Skydive", #selector(NSApplication.orderFrontStandardAboutPanel(_:))), .separator(),
+            item("Settings…", #selector(showSettings), ",", mine: true), item("Set Up…", #selector(showSetup), mine: true), .separator(),
+            item("Hide Claude Skydive", #selector(NSApplication.hide(_:)), "h"), .separator(),
+            item("Quit Claude Skydive", #selector(NSApplication.terminate(_:)), "q")]))
+        all.addItem(menu("File", [item("New Conversation", #selector(fresh), "n", mine: true), item("Open Panel", #selector(openPanel), "o", mine: true),
+                                  item("Close Window", #selector(NSWindow.performClose(_:)), "w")]))
+        all.addItem(menu("Edit", [item("Undo", Selector(("undo:")), "z"), .separator(), item("Cut", #selector(NSText.cut(_:)), "x"),
+                                  item("Copy", #selector(NSText.copy(_:)), "c"), item("Paste", #selector(NSText.paste(_:)), "v"),
+                                  item("Select All", #selector(NSText.selectAll(_:)), "a")]))
+        return all
+    }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         model = AppModel()
@@ -18,6 +64,8 @@ import SwiftUI
         model.hidePanel = { [weak self] in self?.panel.dismiss() }
         model.isPanelVisible = { [weak self] in self?.panel.isVisible ?? false }
         model.openSetup = { [weak self] in self?.showSetup() }
+        model.keepClear = { [weak self] in self?.panel.keepClear(of: $0) }
+        model.giveWay = { [weak self] in self?.giveWay() }
 
         item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = Logo.menuBarImage()
@@ -26,11 +74,12 @@ import SwiftUI
         item.menu = menu
 
         if !model.prefs.finishedSetup || !Permission.allCases.allSatisfy(\.isGranted) { showSetup() }
+        else if !CommandLine.arguments.contains("--quiet") { openPanel() }  // the person opened it, not a connected app
     }
 
     func applicationWillTerminate(_ n: Notification) { model.shutDown() }
 
-    /// Opening the app again from Finder or the Dock brings up the panel.
+    /// Clicking the Dock icon or opening the app again brings up the panel.
     func applicationShouldHandleReopen(_ a: NSApplication, hasVisibleWindows: Bool) -> Bool { openPanel(); return false }
 
     func menuNeedsUpdate(_ menu: NSMenu) {

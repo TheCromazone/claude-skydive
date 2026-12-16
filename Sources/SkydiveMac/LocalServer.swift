@@ -5,7 +5,8 @@ import SkydiveCore
 /// Listens on a private socket in the person's own Library folder. Nothing is reachable from the network,
 /// and only programs running as the same user can connect. Each one still needs the person's approval.
 public final class LocalServer: @unchecked Sendable {
-    public typealias MakeSession = @Sendable () -> MCPSession
+    /// Gets who is connecting, from `Peer.id`.
+    public typealias MakeSession = @Sendable (String) -> MCPSession
     private let lock = NSLock()
     private var listener: Int32 = -1
     private var clients: [Int32: MCPSession] = [:]
@@ -71,7 +72,7 @@ public final class LocalServer: @unchecked Sendable {
         guard getpeereid(c, &uid, &gid) == 0, uid == getuid() else { close(c); return }
         var on: Int32 = 1
         setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &on, socklen_t(MemoryLayout<Int32>.size))
-        let session = makeSession()
+        let session = makeSession(Peer.id(ofSocket: c))
         let n = lock.withLock { clients[c] = session; return clients.count }
         onClientCount?(n)
 

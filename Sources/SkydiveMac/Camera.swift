@@ -153,10 +153,8 @@ public final class Camera: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
         return data
     }
 
-    /// A full-resolution look at part of the screen.
-    public func zoom(_ region: Rect, mapper: DisplayMapper) async throws -> Data {
-        let (display, hidden) = read { ($0.display, $0.hidden) }
-        guard let display else { throw ActionError.failed("The screen can’t be seen right now.") }
+    /// A full-resolution look at part of the screen. It does not need the live view, which may be off.
+    public func zoom(_ region: Rect, mapper: DisplayMapper, display: DisplayInfo, hiding hidden: Set<String>) async throws -> Data {
         let content = try await Self.content()
         guard let sc = content.displays.first(where: { $0.displayID == display.id }) else { throw ActionError.failed("That display is not available.") }
         let a = mapper.toScreen(Point(region.x, region.y)), b = mapper.toScreen(Point(region.x + region.width, region.y + region.height))

@@ -1,3 +1,4 @@
+import AppKit
 import ApplicationServices
 
 /// Since macOS 27.3 a person can allow Accessibility for every app, or have macOS ask about each app in turn.
@@ -17,10 +18,21 @@ public enum AppAccess {
         return !bundleID.isEmpty && check(bundleID, prompt: false)
     }
 
-    /// Shows the system's own question about one app. Only the person can answer it.
-    public static func ask(about bundleID: String) {
+    /// Has macOS show its own question about one app. Only the person can answer it.
+    ///
+    /// macOS asks only about apps the person has put on our list with "Ask First". For any other app it refuses without a
+    /// word, which is why `AccessQuestion` watches whether a question really appears. An ordinary accessibility request
+    /// raises it; the trust check with a prompt is the second try (`byName`).
+    static func ask(about bundleID: String, byName: Bool = false) {
         guard #available(macOS 27.3, *), !bundleID.isEmpty else { return }
-        _ = check(bundleID, prompt: true)
+        if byName { _ = check(bundleID, prompt: true); return }
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+        guard let pid = (running.first(where: \.isActive) ?? running.first)?.processIdentifier else { return }
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 1)
+        var window: CFTypeRef?
+        let result = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute as CFString, &window)
+        log.notice("asked one app for its window, result \(result.rawValue)")
     }
 
     @available(macOS 27.3, *) private static func check(_ target: String, prompt: Bool) -> Bool {

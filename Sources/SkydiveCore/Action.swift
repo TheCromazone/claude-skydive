@@ -123,6 +123,15 @@ public enum ComputerAction: Sendable, Equatable {
     }
 
     var isOnlyMoving: Bool { if case .move = self { return true }; return false }
+    /// Where the mouse button goes down: one point, or none for wherever the pointer is. nil if this presses no button.
+    var pressesAt: [Point]? {
+        switch self {
+        case .click(_, _, let p, _): return p.map { [$0] } ?? []
+        case .drag(let a, _, _): return [a]
+        case .mouseDown: return []
+        default: return nil
+        }
+    }
 
     /// Short present-tense text for the status line.
     public var status: String {

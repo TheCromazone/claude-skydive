@@ -10,6 +10,7 @@ public struct ToolOutcome: Sendable, Equatable {
     public var text: String
     public var isError: Bool
     public var image: Data?
+    var personTookOver = false
 }
 
 /// Runs one reply's actions in order, as they arrive, while the reply is still being written.
@@ -24,20 +25,28 @@ public actor BatchRunner {
     private let snapshot: Snapshot
     private let status: Status
     private let patience: Duration
+    private let refusals: Refusals, requester: Requester
     private var handsOn = 0
     private var haltReason: String?
     private var typed: [String: String] = [:]
-    private var typingAllowed: [String: Bool] = [:]
+    private var typingTarget: [String: TargetInfo] = [:]
+    private var deferredTyping: Set<String> = []
     public private(set) var outcomes: [ToolOutcome] = []
     public private(set) var firstActionAt: ContinuousClock.Instant?
 
     public static let skippedAfterFailure = "Not executed: an earlier computer action in this turn failed."
     public static let personTookOver = "Not executed: the person is using the mouse or keyboard. Check the new picture before going on."
 
+    static let oldPicture = "Not executed: nobody was watching for the person for a while since the last picture, so things may have moved. Check the new picture before going on."
+
     static let passwordWasOpen = "Not executed: the person was at a password field. Check the new picture before going on."
 
-    public init(cockpit: any Cockpit, policy: SafetyPolicy, snapshot: Snapshot, patience: Duration = .seconds(60),
-                status: @escaping Status = { _ in }) {
+    static let movedOn = "Something else was under the pointer by the time it got there, so nothing was clicked. Check the new picture before going on."
+    static let focusChanged = "Keyboard focus or the safety check changed. Input stopped. Check the new picture before going on."
+
+    public init(cockpit: any Cockpit, policy: SafetyPolicy, snapshot: Snapshot, patience: Duration = .seconds(240),
+                refusals: Refusals = Refusals(), requester: Requester = .person, status: @escaping Status = { _ in }) {
+        self.refusals = refusals; self.requester = requester
         self.cockpit = cockpit; self.policy = policy; self.snapshot = snapshot; self.patience = patience; self.status = status
     }
 
@@ -45,7 +54,9 @@ public actor BatchRunner {
     public func halt(_ reason: String) { if haltReason == nil { haltReason = reason } }
 
     public func run(_ items: AsyncStream<BatchItem>) async -> [ToolOutcome] {
+        await cockpit.startWatching()  // what they did before this can't be counted
         handsOn = await cockpit.handsOnCount()
+        if let mark = await cockpit.watchMark(), mark != snapshot.watch { halt(Self.oldPicture) }  // while it is off, each step is refused anyway
         for await item in items {
             switch item {
             case .typing(let id, let text): await typeAhead(id, text)
@@ -61,55 +72,108 @@ public actor BatchRunner {
     /// Types text that is still arriving. Anything from the first line break on waits for the full, reviewed
     /// text, because Return can send a message or run a command.
     private func typeAhead(_ id: String, _ text: String) async {
-        guard haltReason == nil else { return }
-        if typingAllowed[id] == nil {
-            let review = await reviewed(.type(""))
-            typingAllowed[id] = review == .allow
-            if review == .allow { status("Typing") }
-        }
-        guard typingAllowed[id] == true, await !personIsBusy(), await !cockpit.keysAreHidden() else { typingAllowed[id] = false; return }
+        guard haltReason == nil, !deferredTyping.contains(id) else { return }
         var chunk = text
         if let i = text.firstIndex(where: { $0.isNewline || $0 == "\t" }) {
             chunk = String(text[..<i])
-            typingAllowed[id] = false
+            deferredTyping.insert(id)
         }
         guard !chunk.isEmpty else { return }
+        if await personIsBusy() { return halt(Self.personTookOver) }
+        let action = ComputerAction.type(chunk)
+        let now = await cockpit.target(of: action, on: snapshot)
+        let safe = !now.bundleID.isEmpty && policy.review(action, target: now) == .allow
+        if let first = typingTarget[id] {
+            guard first.sameApp(as: now), safe else { return halt(now.panelRefusal ?? Self.focusChanged) }
+        } else {
+            // The full call handles an initial permission question or refusal.
+            guard safe else { deferredTyping.insert(id); return }
+            status("Typing")
+        }
+        guard await !cockpit.keysAreHidden() else { deferredTyping.insert(id); return }
+        guard haltReason == nil, await !personIsBusy() else { return halt(Self.personTookOver) }
         do {
             mark()
-            try await cockpit.type(chunk)
-            typed[id, default: ""] += chunk
-        } catch { typingAllowed[id] = false }
+            try await type(chunk, id: id, target: now)
+        } catch {
+            // Delivery may have partially succeeded. Never replay that chunk as part of the remainder.
+            halt((error as? ActionError)?.message ?? "Typing stopped. Check the new picture before going on.")
+        }
+    }
+
+    /// A throw can follow a partial delivery, including for a single MCP step.
+    private func type(_ text: String, id: String, target: TargetInfo) async throws {
+        if typingTarget[id] == nil { typingTarget[id] = target }
+        try await cockpit.type(text)
+        typed[id, default: ""] += text
     }
 
     private func mark() { if firstActionAt == nil { firstActionAt = .now } }
 
-    private func reviewed(_ action: ComputerAction) async -> Review {
-        policy.review(action, target: await cockpit.target(of: action, on: snapshot))
-    }
-
-    /// Where macOS asks about each app, waits for the person's answer, then looks again at what is there.
-    private func target(of action: ComputerAction) async throws -> TargetInfo {
+    /// The picture excludes our panel. Only move it for an explicit click, before review, never at the final hit test.
+    private func target(of action: ComputerAction, continuing first: TargetInfo?) async throws -> (target: TargetInfo, movedPanel: Bool) {
         var t = await cockpit.target(of: action, on: snapshot)
-        guard !action.isOnlyMoving else { return t }
-        for _ in 0..<2 where t.needsAccess && !policy.isBlocked(bundleID: t.bundleID) {  // a drag can cross two apps
-            try await waitForAccess(to: t)
+        if let first, !first.sameApp(as: t) || t.needsAccess { throw ActionError.failed(t.panelRefusal ?? Self.focusChanged) }
+        guard !action.isOnlyMoving else { return (t, false) }
+        var movedPanel = false
+        if case .click(_, _, let p?, _) = action, t.bundleID.lowercased() == SafetyPolicy.ownBundleID {
+            let front = await cockpit.frontTarget()
+            if let haltReason { throw ActionError.interrupted(haltReason) }
+            if await personIsBusy() { throw ActionError.interrupted(Self.personTookOver) }
+            guard !front.bundleID.isEmpty, !policy.isBlocked(bundleID: front.bundleID),
+                  await !cockpit.keysAreHidden(), await cockpit.preparePanel(clearOf: p, on: snapshot),
+                  await cockpit.focusedFrontTarget().sameApp(as: front), await !personIsBusy(),
+                  haltReason == nil, await cockpit.movePanel(clearOf: p, on: snapshot) else {
+                throw ActionError.blocked(SafetyPolicy.ownWindow)
+            }
             t = await cockpit.target(of: action, on: snapshot)
+            guard t.sameApp(as: front), t.needsAccess || !t.role.isEmpty,
+                  await cockpit.focusedFrontTarget().sameApp(as: front), await !personIsBusy() else {
+                throw ActionError.failed("Claude Skydive couldn’t verify the click target and focus after moving its panel. Nothing was clicked.")
+            }
+            movedPanel = true
         }
-        return t
+        if t.needsAccess && !policy.isBlocked(bundleID: t.bundleID) {
+            try await waitForAccess(to: t)
+        }
+        return (t, movedPanel)
     }
 
-    private func waitForAccess(to app: TargetInfo) async throws {
-        guard !app.bundleID.isEmpty else { throw ActionError.blocked(SafetyPolicy.noAccess(to: app)) }
+    private func waitForAccess(to app: TargetInfo) async throws -> Never {
+        guard !app.bundleID.isEmpty else {
+            throw ActionError.failed("Claude Skydive could not identify the target app. Check the new picture and focus before continuing.")
+        }
+        let no = Refusal(requester: requester, app: app)
+        guard !refusals.contains(no) else { throw ActionError.declined(SafetyPolicy.accessDeclined(to: app, by: requester)) }
         status("Waiting for you to allow \(app.appName)")
         await cockpit.requestAccess(to: app)
+        do { try await answer(about: app) } catch {
+            await cockpit.doneAsking()
+            // No answer counts as a no, or a client that keeps trying would keep asking.
+            switch error as? ActionError { case .declined, .blocked: refusals.add(no); default: break }
+            throw error
+        }
+        await cockpit.doneAsking()
+        try await Task.sleep(for: .milliseconds(300))  // let the question close before the next picture
+        // Even within one app the window, focus or controls may have changed. Flight and MCP
+        // both return a fresh picture after a failed step. A grant is never recorded as a refusal.
+        if let haltReason { throw ActionError.interrupted(haltReason) }
+        let name = app.appName.isEmpty ? "the requested app" : app.appName
+        throw ActionError.failed("macOS allowed \(name). This step and the rest of the batch were skipped. Check the new picture and focus before continuing.")
+    }
+
+    private func answer(about app: TargetInfo) async throws {
         let start = ContinuousClock.now
-        while await !cockpit.hasAccess(to: app) {
+        while true {
+            switch await cockpit.access(to: app) {
+            case .allowed: return
+            case .declined: throw ActionError.declined(SafetyPolicy.accessDeclined(to: app, by: requester))
+            case .waiting: break
+            }
             if let haltReason { throw ActionError.interrupted(haltReason) }
             guard ContinuousClock.now - start < patience else { throw ActionError.blocked(SafetyPolicy.noAccess(to: app)) }
             try await Task.sleep(for: .milliseconds(150))
         }
-        try await Task.sleep(for: .milliseconds(300))  // the question closes and the app gets the keyboard back
-        handsOn = await cockpit.handsOnCount()  // answering it is not the person taking over
     }
 
     /// Claude only acts while pressing Escape twice would stop it.
@@ -134,9 +198,40 @@ public actor BatchRunner {
         }
     }
 
+    private func typingNotice(_ id: String, full: String? = nil) -> String {
+        let progress: String
+        if let sent = typed[id] {
+            progress = sent == full ? "All the text was already typed." : "Some text was already typed."
+        } else {
+            progress = "Some text may already have been typed."
+        }
+        return progress + " Do not repeat it without checking the new picture."
+    }
+
+    /// An unfinished block has no tool result. A failed read discards even completed results.
+    func unreportedTyping(discardingResults: Bool) -> String? {
+        guard !typingTarget.isEmpty else { return nil }
+        let reported = discardingResults ? [] : Set(outcomes.map { $0.call.id })
+        let missing = typingTarget.keys.filter { !reported.contains($0) }
+        // Prefer a confirmed delivery if another attempt ended with an error.
+        guard let id = missing.first(where: { typed[$0] != nil }) ?? missing.first else { return nil }
+        return typingNotice(id)
+    }
+
+    private func failure(_ call: ToolCall, _ reason: String) -> ToolOutcome {
+        let takeover = reason == Self.personTookOver
+        var message = reason
+        // The first attempt can fail mid-chunk. Only warn on the affected call, never echo its text.
+        if call.name == "type", typingTarget[call.id] != nil {
+            if takeover { message = "Typing stopped because the person is using the mouse or keyboard." }
+            message += " " + typingNotice(call.id, full: call.input?["text"]?.string)
+        }
+        return ToolOutcome(call: call, text: message, isError: true, image: nil, personTookOver: takeover)
+    }
+
     private func finish(_ call: ToolCall) async {
         if let haltReason {
-            outcomes.append(ToolOutcome(call: call, text: haltReason, isError: true, image: nil))
+            outcomes.append(failure(call, haltReason))
             return
         }
         do {
@@ -145,7 +240,7 @@ public actor BatchRunner {
         } catch {
             let e = error as? ActionError
             let message = e?.message ?? (error is CancellationError ? "Stopped." : error.localizedDescription)
-            outcomes.append(ToolOutcome(call: call, text: message, isError: true, image: nil))
+            outcomes.append(failure(call, message))
             if haltReason == nil {
                 if case .interrupted = e { haltReason = Self.personTookOver } else { haltReason = Self.skippedAfterFailure }
             }
@@ -178,7 +273,9 @@ public actor BatchRunner {
         }
         if await personIsBusy() { throw ActionError.interrupted(Self.personTookOver) }
 
-        switch policy.review(action, target: try await target(of: action)) {
+        let (seen, movedPanel) = try await target(of: action, continuing: typingTarget[call.id])
+        let review = policy.review(action, target: seen)
+        switch review {
         case .allow: break
         case .block(let why): throw ActionError.blocked(why)
         case .ask(let question): try await ask(question)
@@ -188,11 +285,32 @@ public actor BatchRunner {
 
         status(action.status)
         mark()
+        if let place = action.pressesAt {
+            // A window can come in front while the pointer travels or the person answers, so look again right before pressing.
+            if let p = place.first { try await cockpit.aim(at: p, on: snapshot) }
+            if movedPanel, await !cockpit.focusedFrontTarget().sameApp(as: seen) {
+                throw ActionError.failed("Keyboard focus changed after moving the Claude Skydive panel. Nothing was clicked.")
+            }
+            let now = await cockpit.target(of: action, on: snapshot), fresh = policy.review(action, target: now)
+            guard now.bundleID == seen.bundleID, now.processID == seen.processID, fresh == review,
+                  now.dragDestination == seen.dragDestination,
+                  (review == .allow && !movedPanel) || now == seen else { throw ActionError.failed(Self.movedOn) }
+        }
+        switch action {
+        case .key, .hold, .type:
+            // Approval can take minutes. Do not prompt for, or send anything to, a replacement app.
+            let now = await cockpit.target(of: action, on: snapshot)
+            guard now.sameApp(as: seen), policy.review(action, target: now) == review,
+                  now.isSecure == seen.isSecure, review == .allow || now == seen else { throw ActionError.failed(now.panelRefusal ?? Self.focusChanged) }
+        default: break
+        }
+        if await personIsBusy() { throw ActionError.interrupted(Self.personTookOver) }
+        if let haltReason { throw ActionError.interrupted(haltReason) }
         if case .type(let full) = action {
             // Only the part that was not typed while streaming.
             let already = typed[call.id] ?? ""
             let rest = full.hasPrefix(already) ? String(full.dropFirst(already.count)) : ""
-            if !rest.isEmpty { try await cockpit.type(rest) }
+            if !rest.isEmpty { try await type(rest, id: call.id, target: seen) }
             return ("OK", nil)
         }
         return (try await cockpit.perform(action, on: snapshot), nil)
@@ -224,7 +342,8 @@ public actor BatchRunner {
         case "read_controls":
             status("Reading the window")
             let front = await cockpit.frontTarget()
-            if front.needsAccess, !policy.isBlocked(bundleID: front.bundleID) { try await waitForAccess(to: front) }
+            guard !policy.isBlocked(bundleID: front.bundleID) else { throw ActionError.blocked("The front app is on the blocked list.") }
+            if front.needsAccess { try await waitForAccess(to: front) }
             return (await cockpit.outline(on: snapshot), nil)
         case "switch_display":
             guard let i = input["display"]?.integer else { throw ActionError.invalid("switch_display needs \"display\".") }

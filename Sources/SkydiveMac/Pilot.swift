@@ -37,8 +37,25 @@ public actor Pilot {
     private var buttonDown = false
     public var speed: PointerSpeed = .balanced
     private var onMove: (@Sendable (CGPoint) -> Void)?
+    private let location: @Sendable () -> CGPoint
+    private let send: @Sendable (CGEvent, CGEventTapLocation) throws -> Void
+    /// Whether the person could still take over. One step can take seconds, so this is asked before every event.
+    private var mayGoOn: @Sendable () -> Bool
+    /// How often the watch had lapsed when the last step began. Everything held was pressed since.
+    private var lapses = 0
 
     public init() {
+        self.init(pointer: { CGEvent(source: nil)?.location ?? .zero }, mayGoOn: Self.notYet, post: { $0.post(tap: $1) })
+    }
+    /// Until the engine says how to tell.
+    static let notYet: @Sendable () -> Bool = { false }
+
+    /// Supply both ends of the event path together, so a simulated pointer never needs real input.
+    init(pointer: @escaping @Sendable () -> CGPoint, mayGoOn: @escaping @Sendable () -> Bool = { true },
+         post: @escaping @Sendable (CGEvent, CGEventTapLocation) throws -> Void) {
+        self.mayGoOn = mayGoOn
+        location = pointer
+        send = post
         hardware = CGEventSource(stateID: .hidSystemState)
         session = CGEventSource(stateID: .combinedSessionState)
         for s in [hardware, session] {
@@ -50,15 +67,29 @@ public actor Pilot {
     }
 
     public func set(speed: PointerSpeed) { self.speed = speed }
-    public func set(appByApp: Bool) { self.appByApp = appByApp }
+    /// Before each step. What is held from before the watch last lapsed is let go first.
+    func set(appByApp: Bool, lapses: Int, mayGoOn: @escaping @Sendable () -> Bool) async {
+        await release(before: lapses)
+        (self.appByApp, self.lapses, self.mayGoOn) = (appByApp, lapses, mayGoOn)
+    }
+    /// This can come late, when someone who can take over again has already pressed something new. That stays pressed.
+    func release(before lapses: Int) async { if lapses > self.lapses { await releaseEverything() } }
     public func set(onMove: @escaping @Sendable (CGPoint) -> Void) { self.onMove = onMove }
 
-    nonisolated public var pointer: CGPoint { CGEvent(source: nil)?.location ?? .zero }
+    nonisolated public var pointer: CGPoint { location() }
 
-    private func post(_ e: CGEvent?) throws {
+    private func checkWatch() throws {
+        guard mayGoOn() else {
+            throw ActionError.interrupted("Claude Skydive stopped noticing the person partway, so it let go and stopped. Check the new picture before continuing.")
+        }
+    }
+
+    /// Letting go of what was pressed here is always allowed. A button or key that stays down is worse.
+    private func post(_ e: CGEvent?, lettingGo: Bool = false) throws {
+        if !lettingGo { try checkWatch() }
         guard let e else { throw ActionError.failed("macOS refused to create the input event.") }
         e.setIntegerValueField(.eventSourceUserData, value: Self.tag)
-        e.post(tap: appByApp ? .cgSessionEventTap : .cghidEventTap)
+        try send(e, appByApp ? .cgSessionEventTap : .cghidEventTap)
     }
 
     private func pause(_ ms: Int) async throws { try await Task.sleep(for: .milliseconds(ms)) }
@@ -107,7 +138,7 @@ public actor Pilot {
     }
 
     public func click(_ button: MouseButton, count: Int, at p: CGPoint?, modifiers: Modifiers) async throws {
-        if let p { try await move(to: p) }
+        // BatchRunner has already aimed and checked the receiver. Another hover can change it again.
         let at = p ?? pointer
         let (down, up, b) = Self.types(button)
         let flags = heldFlags.union(Self.flags(modifiers))
@@ -116,23 +147,32 @@ public actor Pilot {
                 let e = CGEvent(mouseEventSource: source, mouseType: type, mouseCursorPosition: at, mouseButton: b)
                 e?.flags = flags  // set explicitly, or a key the person is holding would change the click
                 e?.setIntegerValueField(.mouseEventClickState, value: Int64(n))
-                try post(e)
-                try await pause(wait)
+                try post(e, lettingGo: type == up)
+                do { try await pause(wait) } catch { if type == up { throw error } }  // let go first, even when cancelled
             }
         }
     }
 
     public func button(down: Bool) async throws {
+        // The person may be holding the real one.
+        guard down || buttonDown else { throw ActionError.failed("The mouse button was not held down, so there was nothing to let go.") }
         let e = CGEvent(mouseEventSource: source, mouseType: down ? .leftMouseDown : .leftMouseUp, mouseCursorPosition: pointer, mouseButton: .left)
         e?.flags = heldFlags
         e?.setIntegerValueField(.mouseEventClickState, value: 1)
-        try post(e)
+        try post(e, lettingGo: !down)
         buttonDown = down
         try await pause(20)
     }
 
+    static func checkDragStart(_ a: CGPoint, pointer here: CGPoint) throws {
+        guard hypot(here.x - a.x, here.y - a.y) <= 1 else {
+            throw ActionError.failed("The pointer moved away from the start of the drag. Nothing was dragged.")
+        }
+    }
+
     public func drag(from a: CGPoint, to b: CGPoint, modifiers: Modifiers) async throws {
-        try await move(to: a)
+        // Both ends have just been checked after aiming. Never glide a second time before pressing.
+        try Self.checkDragStart(a, pointer: pointer)
         let before = heldFlags
         heldFlags.formUnion(Self.flags(modifiers))
         defer { heldFlags = before }
@@ -145,7 +185,7 @@ public actor Pilot {
             try await move(to: b)
             try await pause(60)
         } catch {
-            try? await button(down: false)
+            if buttonDown { try? await button(down: false) }
             throw error
         }
         try await button(down: false)
@@ -171,14 +211,17 @@ public actor Pilot {
         (.control, kVK_Control), (.option, kVK_Option), (.shift, kVK_Shift), (.command, kVK_Command), (.function, kVK_Function),
     ]
 
-    /// Finds the key that types a character on the person's current keyboard layout.
-    static func keyCode(for c: Character) -> (CGKeyCode, shift: Bool)? {
+    /// `dead` keys wait for the next key, such as the accent keys on a US International keyboard.
+    struct Key: Equatable { var code: CGKeyCode, shift: Bool, dead = false }
+
+    /// Which key types which character on the person's current keyboard layout. Text Input Sources must be read on the main thread.
+    @MainActor static func keys() -> [Character: Key] {
         guard let src = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue(),
-              let raw = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+              let raw = TISGetInputSourceProperty(src, kTISPropertyUnicodeKeyLayoutData) else { return [:] }
         let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue() as Data
-        let wanted = String(c)
-        return data.withUnsafeBytes { buf -> (CGKeyCode, shift: Bool)? in
-            guard let layout = buf.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return nil }
+        return data.withUnsafeBytes { buf in
+            guard let layout = buf.baseAddress?.assumingMemoryBound(to: UCKeyboardLayout.self) else { return [:] }
+            var found: [Character: Key] = [:]
             for shift in [false, true] {
                 for code in CGKeyCode(0)..<CGKeyCode(51) {
                     var dead: UInt32 = 0, n = 0
@@ -186,11 +229,22 @@ public actor Pilot {
                     let state = UInt32(shift ? (shiftKey >> 8) & 0xFF : 0)
                     guard UCKeyTranslate(layout, code, UInt16(kUCKeyActionDown), state, UInt32(LMGetKbdType()),
                                          OptionBits(kUCKeyTranslateNoDeadKeysBit), &dead, 4, &n, &chars) == noErr, n > 0 else { continue }
-                    if String(utf16CodeUnits: chars, count: n) == wanted { return (code, shift) }
+                    let typed = String(utf16CodeUnits: chars, count: n)
+                    guard typed.count == 1, found[typed.first!] == nil else { continue }
+                    var waits: UInt32 = 0
+                    UCKeyTranslate(layout, code, UInt16(kUCKeyActionDown), state, UInt32(LMGetKbdType()), 0, &waits, 4, &n, &chars)
+                    found[typed.first!] = Key(code: code, shift: shift, dead: waits != 0)
                 }
             }
-            return nil
+            return found
         }
+    }
+
+    /// False while an input method, such as one for Japanese, would turn plain key presses into something else.
+    @MainActor private static func typesPlainly() -> Bool {
+        guard let src = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
+              let type = TISGetInputSourceProperty(src, kTISPropertyInputSourceType) else { return false }
+        return Unmanaged<CFString>.fromOpaque(type).takeUnretainedValue() == kTISTypeKeyboardLayout
     }
 
     private func resolve(_ chord: KeyChord) async throws -> (CGKeyCode?, CGEventFlags) {
@@ -201,21 +255,18 @@ public actor Pilot {
             if (123...126).contains(c) { flags.formUnion([.maskNumericPad, .maskSecondaryFn]) }
             return (CGKeyCode(c), flags)
         case .character(let c):
-            // Text Input Sources must be read on the main thread.
-            let found = await MainActor.run { () -> (CGKeyCode, shift: Bool)? in
-                let typed = chord.modifiers.isEmpty ? c : Character(c.lowercased())
-                return Self.keyCode(for: typed) ?? Self.keyCode(for: c)
-            }
-            guard let (code, shift) = found else { throw ActionError.invalid("The keyboard has no \"\(c)\" key. Use type instead.") }
-            if shift { flags.insert(.maskShift) }
-            return (code, flags)
+            let keys = await Self.keys(), typed = chord.modifiers.isEmpty ? c : Character(c.lowercased())
+            let found = keys[typed] ?? keys[c]
+            guard let found else { throw ActionError.invalid("The keyboard has no \"\(c)\" key. Use type instead.") }
+            if found.shift { flags.insert(.maskShift) }
+            return (found.code, flags)
         }
     }
 
     private func key(_ code: CGKeyCode, down: Bool, flags: CGEventFlags) throws {
         let e = CGEvent(keyboardEventSource: source, virtualKey: code, keyDown: down)
         e?.flags = flags.union(heldFlags)
-        try post(e)
+        try post(e, lettingGo: !down)
     }
 
     public func press(_ chord: KeyChord, times: Int) async throws {
@@ -223,7 +274,7 @@ public actor Pilot {
         guard let code else { return try await hold(chord, seconds: 0.05) }
         for _ in 0..<times {
             try key(code, down: true, flags: flags)
-            try await pause(10)
+            try? await pause(10)  // let go first, even when cancelled
             try key(code, down: false, flags: flags)
             try await pause(times > 1 ? 14 : 8)
         }
@@ -234,11 +285,17 @@ public actor Pilot {
         var pressed: [CGKeyCode] = []
         for (m, k) in Self.modifierKeys where chord.modifiers.contains(m) { pressed.append(CGKeyCode(k)) }
         if let code { pressed.append(code) }
-        heldKeys += pressed
         heldFlags.formUnion(flags)
-        for k in pressed { try key(k, down: true, flags: flags) }
-        do { try await Task.sleep(for: .seconds(seconds)) } catch { releaseKeys(); throw error }
-        releaseKeys()
+        defer { releaseKeys() }
+        for k in pressed {
+            try key(k, down: true, flags: flags)
+            heldKeys.append(k)
+        }
+        let end = ContinuousClock.now + .seconds(seconds)
+        while ContinuousClock.now < end {
+            try checkWatch()
+            try await Task.sleep(for: min(.milliseconds(50), end - ContinuousClock.now))
+        }
     }
 
     private func releaseKeys() {
@@ -247,30 +304,40 @@ public actor Pilot {
         heldKeys = []
     }
 
-    public func type(_ text: String) async throws {
-        var chunk: [UniChar] = []
-        func flush() async throws {
-            guard !chunk.isEmpty else { return }
-            for down in [true, false] {
-                let e = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: down)
-                e?.flags = []
-                e?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-                try post(e)
-            }
-            chunk.removeAll(keepingCapacity: true)
-            try await Task.sleep(for: .microseconds(5000))
+    /// One key press.
+    struct Stroke: Equatable { var key: Key, text: String }
+
+    /// One key press for each character. A press can carry a whole word, and text fields take it, but apps that read keys
+    /// one at a time, such as Calculator, see only its first character.
+    static func strokes(for text: String, keys: [Character: Key]) -> [Stroke] {
+        text.map { c in
+            let key = keys[c].flatMap { $0.dead ? nil : $0 }
+            return Stroke(key: key ?? Key(code: 0, shift: false), text: String(c))
         }
-        for c in text {
-            if c.isNewline || c == "\t" {
-                try await flush()
-                try await press(KeyChord(key: .code(c == "\t" ? 48 : 36, name: "")), times: 1)
+    }
+
+    /// The press and the release. The text goes along, so the right character arrives whatever the keyboard layout.
+    static func events(for stroke: Stroke, source: CGEventSource?) -> [CGEvent?] {
+        let units = Array(stroke.text.utf16)
+        return [true, false].map { down in
+            let e = CGEvent(keyboardEventSource: source, virtualKey: stroke.key.code, keyDown: down)
+            e?.flags = stroke.key.shift ? .maskShift : []
+            e?.keyboardSetUnicodeString(stringLength: units.count, unicodeString: units)
+            return e
+        }
+    }
+
+    public func type(_ text: String) async throws {
+        let keys = await MainActor.run { Self.typesPlainly() ? Self.keys() : [:] }
+        for (i, stroke) in Self.strokes(for: text, keys: keys).enumerated() {
+            if stroke.text == "\t" || stroke.text.first!.isNewline {
+                try await press(KeyChord(key: .code(stroke.text == "\t" ? 48 : 36, name: "")), times: 1)
                 continue
             }
-            let units = Array(String(c).utf16)
-            if chunk.count + units.count > 16 { try await flush() }
-            chunk += units
+            for (i, e) in Self.events(for: stroke, source: source).enumerated() { try post(e, lettingGo: i == 1) }
+            if i % 2 == 1 { try await Task.sleep(for: .microseconds(3000)) }
         }
-        try await flush()
+        try await pause(3)
     }
 
     public func releaseEverything() async {

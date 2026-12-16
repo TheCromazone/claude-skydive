@@ -35,6 +35,7 @@ if fd == nil, ProcessInfo.processInfo.environment["SKYDIVE_SOCKET"] == nil {
     if app.pathExtension == "app" {
         let config = NSWorkspace.OpenConfiguration()
         config.activates = false
+        config.arguments = ["--quiet"]
         NSWorkspace.shared.openApplication(at: app, configuration: config)
         for _ in 0..<50 where fd == nil { usleep(200_000); fd = connectOnce() }
     }

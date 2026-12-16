@@ -45,8 +45,9 @@ public final class Engine: Cockpit, @unchecked Sendable {
     }
 
     public let camera = Camera()
-    public let pilot = Pilot()
-    public let hands = Hands()
+    public let pilot: Pilot
+    public let hands: Hands
+    private let isTrusted: @Sendable () -> Bool, askToListen: () -> Void
     private let overlay: Overlay
     private let lock = NSLock()
     private var options = Options()
@@ -57,10 +58,21 @@ public final class Engine: Cockpit, @unchecked Sendable {
     public var onApproval: @Sendable (ApprovalRequest) async -> Bool = { _ in false }
     /// Gives keyboard focus back to the person's app if our own panel has it. Returns whether it had it.
     public var yieldKeyboard: @MainActor @Sendable () -> Bool = { false }
+    public var panelAction: @MainActor @Sendable (CGPoint?) -> PanelAction = { _ in .proceed }
     public var isOwnPanel: @Sendable (CGPoint) -> Bool = { _ in false }
+    public var movePanelIfSafe: @MainActor @Sendable (CGPoint) -> Bool = { _ in false }
+    /// How macOS's question about one app is going; nil once it is over. The app shows this to the person.
+    public var onAccess: @Sendable (TargetInfo, AccessQuestion.Stage?) -> Void = { _, _ in }
 
-    @MainActor public init(overlay: Overlay) {
+    @MainActor public convenience init(overlay: Overlay) {
+        self.init(overlay: overlay, hands: Hands(), pilot: Pilot(), isTrusted: { Permission.accessibility.isGranted }, askToListen: { Permission.input.request() })
+    }
+
+    /// Supply all of these together, so a test never needs real input or a real permission.
+    @MainActor init(overlay: Overlay, hands: Hands, pilot: Pilot, isTrusted: @escaping @Sendable () -> Bool, askToListen: @escaping () -> Void) {
+        (self.hands, self.pilot, self.isTrusted, self.askToListen) = (hands, pilot, isTrusted, askToListen)
         self.overlay = overlay
+        hands.onLapse = { [pilot] n in Task { await pilot.release(before: n) } }  // nobody could take over, so nothing stays pressed
         Task { [pilot] in
             await pilot.set { p in Task { @MainActor in overlay.pointer(at: p) } }
         }
@@ -97,24 +109,39 @@ public final class Engine: Cockpit, @unchecked Sendable {
         guard Permission.screen.isGranted else {
             throw ActionError.failed("Turn on Screen Recording for Claude Skydive in System Settings, then reopen the app.")
         }
+        let watch = await watchMark()
         let (d, index, count) = try display(repick: !settled)
         try await camera.start(display: d, longEdge: current.longEdge, hiding: current.blockedApps)
         let (jpeg, mapper) = try await camera.picture(settled: settled)
         let front = NSWorkspace.shared.frontmostApplication
         let hidden = current.blockedApps.contains(front?.bundleIdentifier?.lowercased() ?? "")
         return Snapshot(jpeg: jpeg, mapper: mapper, appName: hidden ? "a blocked app" : front?.localizedName ?? "",
-                        windowTitle: hidden ? "" : AX.frontWindowTitle(), displayIndex: index, displayCount: count)
+                        windowTitle: hidden ? "" : AX.frontWindowTitle(front), displayIndex: index, displayCount: count, watch: watch)
     }
 
     public func zoom(_ region: Rect, on snapshot: Snapshot) async throws -> Data {
-        try await camera.zoom(region, mapper: snapshot.mapper)
+        guard Permission.screen.isGranted else {
+            throw ActionError.failed("Turn on Screen Recording for Claude Skydive in System Settings, then reopen the app.")
+        }
+        let display = try Self.display(of: snapshot.mapper, in: DisplayInfo.all())
+        return try await camera.zoom(region, mapper: snapshot.mapper, display: display, hiding: current.blockedApps)
+    }
+
+    /// The display a picture shows. The live view may have moved to another one since.
+    static func display(of picture: DisplayMapper, in all: [DisplayInfo]) throws(ActionError) -> DisplayInfo {
+        let r = picture.display
+        guard let d = all.first(where: { $0.bounds == CGRect(x: r.x, y: r.y, width: r.width, height: r.height) }) else {
+            throw .failed("The displays have changed since that picture. Look again first.")
+        }
+        return d
     }
 
     public func outline(on snapshot: Snapshot) async -> String {
-        if let id = NSWorkspace.shared.frontmostApplication?.bundleIdentifier, current.blockedApps.contains(id.lowercased()) {
+        guard let front = NSWorkspace.shared.frontmostApplication else { return "No app is in front." }
+        if let id = front.bundleIdentifier, current.blockedApps.contains(id.lowercased()) {
             return "The front app is on the blocked list."
         }
-        return AX.outline(mapper: snapshot.mapper)
+        return AX.outline(front, mapper: snapshot.mapper)
     }
 
     public func switchDisplay(to index: Int) async throws {
@@ -140,46 +167,112 @@ public final class Engine: Cockpit, @unchecked Sendable {
     }
 
     /// Keys must go to the person's app, never to our own panel, which they may just have clicked.
-    private func aimKeyboard() async {
-        if await yieldKeyboard() { try? await Task.sleep(for: .milliseconds(80)) }
+    private func aimKeyboard(clearOf point: CGPoint? = nil) async -> PanelAction {
+        let action = await MainActor.run {
+            let action = panelAction(point)
+            if action == .yieldKeyboard, !yieldKeyboard() { return PanelAction.stop }
+            return action
+        }
+        guard action == .yieldKeyboard else { return action }
+        do { try await Task.sleep(for: .milliseconds(80)) } catch { return .stop }
+        return await panelAction(point)
+    }
+
+    public func preparePanel(clearOf p: Point, on snapshot: Snapshot) async -> Bool {
+        await aimKeyboard(clearOf: point(p, snapshot)) == .proceed
+    }
+
+    /// Never change focus between the runner's last review and delivery.
+    func checkKeyboard() async throws {
+        try Self.checkKeyboard(await panelAction(nil))
+    }
+
+    static func checkKeyboard(_ panel: PanelAction) throws(ActionError) {
+        switch panel {
+        case .proceed: return
+        case .writing: throw .blocked("The person is writing in the Claude Skydive panel. Wait for them to finish.")
+        case .question: throw .blocked("A question is open in the Claude Skydive panel. Wait for the person to answer.")
+        case .busy: throw .interrupted(BatchRunner.personTookOver)
+        case .stop, .yieldKeyboard: throw .blocked("Claude Skydive couldn’t verify that its panel released the keyboard. Check focus before continuing.")
+        }
+    }
+
+    static func keyboardTarget(_ panel: PanelAction, focused: () -> TargetInfo) -> TargetInfo {
+        do { try checkKeyboard(panel) } catch { return .stoppedByPanel(error.message) }
+        return focused()
+    }
+
+    private func target(at p: CGPoint) async -> TargetInfo {
+        AX.target(at: p, isOwnPanel: isOwnPanel(p), owner: await AX.owner(at: p))
+    }
+
+    public func movePanel(clearOf p: Point, on snapshot: Snapshot) async -> Bool {
+        await movePanelIfSafe(point(p, snapshot))
+    }
+
+    public func focusedFrontTarget() async -> TargetInfo {
+        let front = await frontTarget()
+        guard let pid = front.processID, pid == AX.focusedPID() else { return TargetInfo() }
+        return front
+    }
+
+    public func aim(at p: Point, on snapshot: Snapshot) async throws {
+        try await requireControl()
+        try await pilot.move(to: point(p, snapshot))
     }
 
     public func target(of action: ComputerAction, on snapshot: Snapshot) async -> TargetInfo {
         switch action {
         case .type, .key, .hold:
             await letFocusSettle()
-            await aimKeyboard()
-            return AX.focused()
-        case .click(_, _, let p, _), .scroll(_, _, let p, _):
-            let at = p.map { point($0, snapshot) } ?? pilot.pointer
-            return AX.target(at: at, isOwnPanel: isOwnPanel(at))
-        case .move(let p):
-            let at = point(p, snapshot)
-            return AX.target(at: at, isOwnPanel: isOwnPanel(at))
+            return Self.keyboardTarget(await aimKeyboard(), focused: AX.focused)
+        case .click(_, _, let p, _), .scroll(_, _, let p, _): return await target(at: p.map { point($0, snapshot) } ?? pilot.pointer)
+        case .move(let p): return await target(at: point(p, snapshot))
         case .drag(let a, let b, _):
-            // Both ends matter: dropping something on a blocked app is as bad as taking something from it.
-            let end = point(b, snapshot), start = point(a, snapshot)
-            let drop = AX.target(at: end, isOwnPanel: isOwnPanel(end))
-            return drop.needsAccess || current.blockedApps.contains(drop.bundleID.lowercased()) ? drop : AX.target(at: start, isOwnPanel: isOwnPanel(start))
-        default:
-            let at = pilot.pointer
-            return AX.target(at: at, isOwnPanel: isOwnPanel(at))
+            return await Self.dragTarget(from: point(a, snapshot), to: point(b, snapshot), blocked: current.blockedApps, lookup: target(at:))
+        default: return await target(at: pilot.pointer)
         }
     }
 
-    private func requireControl() async throws {
-        guard Permission.accessibility.isGranted else {
-            throw ActionError.failed("Turn on Accessibility for Claude Skydive in System Settings so it can use the mouse and keyboard.")
+    /// Resolve the drop first. A protected or unapproved end must stop the drag before pressing at its start.
+    static func dragTarget(from start: CGPoint, to end: CGPoint, blocked: @autoclosure () -> Set<String>,
+                           lookup: (CGPoint) async -> TargetInfo) async -> TargetInfo {
+        let drop = await lookup(end)
+        if drop.needsAccess || blocked().contains(drop.bundleID.lowercased()) { return drop }
+        guard !drop.bundleID.isEmpty else { return TargetInfo(needsAccess: true) }
+        var source = await lookup(start)
+        if source.needsAccess || blocked().contains(source.bundleID.lowercased()) { return source }
+        guard !source.bundleID.isEmpty else { return TargetInfo(needsAccess: true) }
+        source.dragDestination = .init(drop)
+        return source
+    }
+
+    /// Claude only acts while the person can take over or press Escape twice, and only if they could since the batch began.
+    /// Returns how often the watch had lapsed, read first: if that changes, even while this runs, the step must stop.
+    private func requireWatch() throws -> Int {
+        let lapses = hands.lapses
+        guard isTrusted() else {
+            throw ActionError.failed("Turn on \(SafetyPolicy.controlPane) for Claude Skydive in System Settings so it can use the mouse and keyboard.")
         }
-        // Claude only moves while the person can take over or press Escape twice.
+        let wasWatching = hands.isWatching
         guard hands.start() else {
             log.error("take-over watch refused, listen access \(Permission.input.isGranted)")
-            Permission.input.request()
+            askToListen()
             throw ActionError.failed("Claude Skydive can’t notice the person taking over, so it will not touch anything. Ask them to turn on "
                 + "Claude Skydive in System Settings, Privacy & Security, Input Monitoring.")
         }
+        guard wasWatching else { throw Self.lapsed }
+        return lapses
+    }
+
+    private static let lapsed = ActionError.interrupted("Claude Skydive had stopped noticing the person, so this was not done. Check the new picture before continuing.")
+
+    private func isWatched(since lapses: Int) -> Bool { isTrusted() && hands.lapses == lapses }
+
+    private func requireControl() async throws {
+        let lapses = try requireWatch()
         guard !IsSecureEventInputEnabled() else { throw ActionError.blocked(SafetyPolicy.keysHidden) }
-        await pilot.set(appByApp: !AppAccess.coversEveryApp)
+        await pilot.set(appByApp: !AppAccess.coversEveryApp, lapses: lapses, mayGoOn: { [weak self] in self?.isWatched(since: lapses) ?? false })
         camera.actionStarts()
     }
 
@@ -200,7 +293,7 @@ public final class Engine: Cockpit, @unchecked Sendable {
             guard ContinuousClock.now - sent < .milliseconds(500) else {
                 log.error("macOS dropped our input, every app \(AppAccess.coversEveryApp), post access \(CGPreflightPostEventAccess())")
                 throw ActionError.failed("macOS did not let this through, so nothing happened. Ask the person to check Claude Skydive in System Settings, "
-                    + "Privacy & Security, Accessibility.")
+                    + "Privacy & Security, \(SafetyPolicy.controlPane).")
             }
             try await Task.sleep(for: .milliseconds(5))
         }
@@ -209,10 +302,51 @@ public final class Engine: Cockpit, @unchecked Sendable {
     public func frontTarget() async -> TargetInfo {
         NSWorkspace.shared.frontmostApplication.map { AX.identity(of: $0.processIdentifier) } ?? TargetInfo()
     }
-    public func hasAccess(to app: TargetInfo) async -> Bool { AppAccess.covers(app.bundleID) }
+
+    // MARK: macOS's question about one app
+
+    private struct Asking { var app: TargetInfo, question: AccessQuestion, since = ContinuousClock.now, askedByName = false, refused = false }
+    private var asking: Asking?
+
     public func requestAccess(to app: TargetInfo) async {
         log.notice("asking macOS about one app, every app \(AppAccess.coversEveryApp), watch \(self.hands.isWatching), post \(CGPreflightPostEventAccess())")
+        lock.withLock { asking = Asking(app: app, question: AccessQuestion(before: Set(AccessQuestion.windows().keys))) }
+        onAccess(app, .asking)
         AppAccess.ask(about: app.bundleID)
+    }
+
+    public func access(to app: TargetInfo) async -> AccessAnswer {
+        if AppAccess.covers(app.bundleID) { return .allowed }
+        let windows = AccessQuestion.windows()
+        let (stage, isNews, askByName, refused) = lock.withLock { () -> (AccessQuestion.Stage, Bool, Bool, Bool) in
+            guard var a = asking else { return (.asking, false, false, false) }
+            let old = a.question.stage, elapsed = ContinuousClock.now - a.since
+            a.question.look(windows, elapsed: elapsed)
+            let askByName = a.question.stage == .asking && elapsed > .seconds(2) && !a.askedByName
+            if askByName { a.askedByName = true }
+            asking = a
+            return (a.question.stage, a.question.stage != old, askByName, a.refused)
+        }
+        if askByName { AppAccess.ask(about: app.bundleID, byName: true) }
+        if isNews {
+            log.notice("macOS question about one app: \(stage.name, privacy: .public)")
+            onAccess(app, stage)
+        }
+        return refused || stage == .closed ? .declined : .waiting
+    }
+
+    public func doneAsking() async {
+        guard let app = lock.withLock({ () -> TargetInfo? in defer { asking = nil }; return asking?.app }) else { return }
+        log.notice("question about one app is over, allowed \(AppAccess.covers(app.bundleID))")
+        onAccess(app, nil)
+    }
+
+    /// The person said no in our own panel.
+    public func refuseAccess() { lock.withLock { asking?.refused = true } }
+
+    public func askAgain() {
+        guard let app = lock.withLock({ asking?.app }) else { return }
+        Task { await requestAccess(to: app) }
     }
 
     public func perform(_ action: ComputerAction, on snapshot: Snapshot) async throws -> String {
@@ -244,13 +378,13 @@ public final class Engine: Cockpit, @unchecked Sendable {
         case .scroll(let d, let n, let at, let m):
             try await pilot.scroll(d, amount: n, at: at.map { point($0, snapshot) }, modifiers: m)
         case .type(let t):
-            await aimKeyboard()
+            try await checkKeyboard()
             try await pilot.type(t)
         case .key(let k, let times):
-            await aimKeyboard()
+            try await checkKeyboard()
             try await pilot.press(k, times: times)
         case .hold(let k, let s):
-            await aimKeyboard()
+            try await checkKeyboard()
             try await pilot.hold(k, seconds: s)
         case .screenshot, .zoom, .wait, .cursorPosition: break
         }
@@ -259,7 +393,7 @@ public final class Engine: Cockpit, @unchecked Sendable {
     public func type(_ text: String) async throws {
         try await requireControl()
         guard !text.isEmpty else { return }
-        try await delivering { await aimKeyboard(); try await pilot.type(text) }
+        try await delivering { try await checkKeyboard(); try await pilot.type(text) }
     }
 
     public func releaseEverything() async { await pilot.releaseEverything() }
@@ -270,42 +404,52 @@ public final class Engine: Cockpit, @unchecked Sendable {
 
     public func approve(_ request: ApprovalRequest) async -> Bool { await onApproval(request) }
     public func handsOnCount() async -> Int { hands.count }
+    public func startWatching() async { hands.start() }
+    public func watchMark() async -> Int? {
+        let lapses = hands.lapses
+        return hands.isWatching ? lapses : nil
+    }
     public func waitForHandsOff() async {
-        if Permission.accessibility.isGranted { hands.start() }
+        hands.start()
         await hands.waitUntilQuiet()
     }
 
     // MARK: Opening things
 
     public func open(_ what: String) async throws -> String {
+        let lapses = try requireWatch()
+        func check() throws { guard isWatched(since: lapses) else { throw Self.lapsed } }  // finding the app can take a moment
         camera.actionStarts()
         let text = what.trimmingCharacters(in: .whitespacesAndNewlines)
         let blocked = current.blockedApps
         switch Opener.plan(text) {
         case .refuse(let why): throw ActionError.blocked(why)
         case .web(let url):
+            try check()
             guard NSWorkspace.shared.open(url) else { throw ActionError.failed("Couldn’t open \(url.absoluteString).") }
             return "Opening \(url.absoluteString)."
         case .file(let url):
             guard FileManager.default.fileExists(atPath: url.path) else { throw ActionError.failed("There is nothing at \(url.path).") }
-            if url.pathExtension == "app" { return try await launch(url, blocked: blocked) }
+            if url.pathExtension == "app" { return try await launch(url, blocked: blocked, check: check) }
             if Opener.runsCode(url) {
                 throw ActionError.blocked("Opening \(url.lastPathComponent) would run a program. Ask the person to open it themselves.")
             }
+            try check()
             guard NSWorkspace.shared.open(url) else { throw ActionError.failed("Couldn’t open \(url.lastPathComponent).") }
             return "Opening \(url.lastPathComponent)."
         case .app(let name):
             guard let url = Opener.findApp(name) else { throw ActionError.failed("There is no app called “\(name)” on this Mac.") }
-            return try await launch(url, blocked: blocked)
+            return try await launch(url, blocked: blocked, check: check)
         }
     }
 
-    private func launch(_ url: URL, blocked: Set<String>) async throws -> String {
+    private func launch(_ url: URL, blocked: Set<String>, check: () throws -> Void) async throws -> String {
         let id = Bundle(url: url)?.bundleIdentifier ?? ""
         let name = url.deletingPathExtension().lastPathComponent
         if blocked.contains(id.lowercased()) { throw ActionError.blocked("\(name) is on the blocked list, so Claude Skydive will not open it.") }
         let c = NSWorkspace.OpenConfiguration()
         c.activates = true
+        try check()
         do { _ = try await NSWorkspace.shared.openApplication(at: url, configuration: c) }
         catch { throw ActionError.failed("Couldn’t open \(name): \(error.localizedDescription)") }
         // Wait for it to come forward, so the next key press lands in the right app.

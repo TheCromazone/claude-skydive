@@ -26,12 +26,14 @@ foreground comes from that feature. All code and artwork here are original.
 ## Build it
 
 ```bash
-scripts/build-app.sh
+scripts/build-app.sh --install
 ```
 
 ```bash
-open "dist/Claude Skydive.app"
+open "/Applications/Claude Skydive.app"
 ```
+
+It sits in your Applications folder with its own icon. Click the icon, or press the shortcut, to open the panel.
 
 The app then walks you through its permissions.
 
@@ -39,16 +41,22 @@ The app then walks you through its permissions.
 
 | Switch in System Settings, Privacy & Security | Why |
 |---|---|
-| Accessibility | To use the mouse and keyboard |
+| System & App Protection Override (called Accessibility before macOS 27.3) | To use the mouse and keyboard |
 | Screen & System Audio Recording | To see the screen, only while it is in use |
 | Input Monitoring | To notice you taking over, if macOS asks about each app separately |
 
-Recent macOS versions can limit Accessibility to apps you approve one at a time. That works: macOS asks the first time
-Claude needs a new app, and Claude waits for your answer.
+Since macOS 27.3 you choose which apps Claude Skydive may use. Click ⓘ next to Claude Skydive in that list, add an app, and pick
+"Ask First" (macOS asks you when Claude needs it) or ongoing access. For an app that isn't on the list, macOS refuses without
+asking. The panel then shows a card that names the app and takes you to the right place, and Claude waits up to four minutes.
 
-**After each rebuild** macOS treats the app as a new one. If a switch is on but Set Up still says "Turn on", remove Claude
-Skydive from that list with the − button and add it again. Signing with your own Developer ID avoids this:
-`SIGN_IDENTITY="Developer ID Application: …" scripts/build-app.sh`.
+If you say no, stop Claude, or don't answer, the same requester isn't allowed to ask about that again: not on its next try, and
+not after it reconnects. The panel lists what was turned down, with a "Let It Ask Again" button. A new request of your own
+always starts fresh.
+
+**Rebuilding.** macOS remembers permissions by signature. The build script signs with a certificate called "Claude Skydive
+Local Signing" from your login keychain if there is one, or with `SIGN_IDENTITY="Developer ID Application: …"`. With neither,
+macOS treats every build as a new app: if a switch is on but Set Up still says "Turn on", remove Claude Skydive from that list
+with the − button and add it again.
 
 ## Connect Claude
 
@@ -69,6 +77,8 @@ The app can't sign in to claude.ai with your plan directly, because Anthropic do
 | Stop | Esc twice, the Stop button, or say "stop" |
 | Take over | Move the mouse or type. Claude skips its remaining steps and looks again |
 
+Only one thing drives the Mac at a time. Your own request ends whatever Claude Code or Claude Desktop was doing there.
+
 ## Safety
 
 Claude can make mistakes, and text on a page can try to mislead it. Stay at the screen while it works.
@@ -79,6 +89,8 @@ Claude can make mistakes, and text on a page can try to mislead it. Stay at the 
   it can miss one with an unusual name.
 - It doesn't click password fields or type into them. While any password field has focus, macOS hides the keyboard from
   other apps, so Esc couldn't stop Claude. It does nothing until the field loses focus.
+- It only acts while it can notice you. If macOS stops reporting your mouse and keyboard, or takes the permission away, it lets go
+  of what it holds and stops. It then needs a new picture before it goes on.
 - It can't see or touch password managers, Keychain Access, the Claude app or itself. You can block more apps.
 - **Other programs can press its buttons.** If another tool on your Mac can control the mouse, it can also press Allow or Yes.
 
@@ -97,14 +109,17 @@ seconds, plus the time Claude needs to think.
 ## Tests
 
 ```bash
-swift test
+swift test --no-parallel
 ```
+
+Four of the tests show small windows for a moment. Leave the mouse and keyboard alone while they run.
 
 `scripts/build-app.sh --playground` also builds a harmless practice window, and `scripts/e2e.py <folder>` drives the real app
 against it. Add `--by-hand` to check that a real mouse and a real Esc key stop it.
 
-Not tested yet: a full task with the Claude API, the browser sign-in with the real `ant` tool, live microphone use, use from
-Claude Code or Claude Desktop, and Accessibility turned on for every app.
+Tried by hand with a signed-in account, just before the latest safety changes: a short Calculator sum, and finding and playing a
+song in Spotify. Tested only in simulation: use from Claude Code or Claude Desktop, and what happens when macOS stops reporting your
+input. Not tested yet: longer tasks, the browser sign-in with the real `ant` tool, live microphone use, and access to every app at once.
 
 ## Licence
 

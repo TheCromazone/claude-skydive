@@ -5,6 +5,6 @@ MainActor.assumeIsolated {
     let app = NSApplication.shared
     let delegate = AppDelegate()
     app.delegate = delegate
-    app.setActivationPolicy(.accessory)  // lives in the menu bar
+    app.setActivationPolicy(.regular)  // an ordinary app with a Dock icon, and a menu bar item too
     withExtendedLifetime(delegate) { app.run() }
 }

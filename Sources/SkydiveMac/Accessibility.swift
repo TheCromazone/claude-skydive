@@ -95,49 +95,45 @@ public enum AX {
         return found
     }
 
-    /// What a click at `p` would land on. `isOwnPanel` says whether one of our own panels is there; our
-    /// see-through drawing layer is not, so it is looked through.
-    static func target(at p: CGPoint, isOwnPanel: Bool) -> TargetInfo {
-        let me = ProcessInfo.processInfo.processIdentifier
-        if isOwnPanel { return TargetInfo(appName: "Claude Skydive", bundleID: "dev.claudeskydive.app", role: "AXWindow") }
-        guard AppAccess.coversEveryApp else {
-            // macOS decides app by app, so find out whose window it is before asking that app anything.
-            guard let owner = owner(at: p) else { return TargetInfo(needsAccess: true) }
-            let t = identity(of: owner)
-            guard !t.needsAccess else { return t }
-            return hit(app(owner), p).map(info(for:)) ?? t
+    /// What a click at `p` would land on. `owner` is whose window that is, from `owner(at:)`.
+    static func target(at p: CGPoint, isOwnPanel: Bool, owner: pid_t?) -> TargetInfo {
+        if isOwnPanel || owner == ProcessInfo.processInfo.processIdentifier {
+            return TargetInfo(appName: "Claude Skydive", bundleID: "dev.claudeskydive.app", role: "AXWindow")
         }
-        let system = AXUIElementCreateSystemWide()
-        AXUIElementSetMessagingTimeout(system, timeout)
-        if let e = hit(system, p), pid(of: e) != me { return info(for: e) }
-        // Either our drawing layer is on top or the app does not answer. Ask the window list who is there.
-        let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        for w in windows {
-            guard let owner = w[kCGWindowOwnerPID as String] as? pid_t, owner != me,
-                  let layer = w[kCGWindowLayer as String] as? Int, layer == 0 || layer == 3 || layer == 8 || layer == 101,
-                  let b = w[kCGWindowBounds as String] as? NSDictionary, let frame = CGRect(dictionaryRepresentation: b), frame.contains(p)
-            else { continue }
-            if let e = hit(app(owner), p) { return info(for: e) }
-            let running = NSRunningApplication(processIdentifier: owner)
-            return TargetInfo(appName: running?.localizedName ?? "", bundleID: running?.bundleIdentifier ?? "")
-        }
-        return TargetInfo()
+        guard let owner else { return TargetInfo(needsAccess: !AppAccess.coversEveryApp) }
+        // macOS may decide app by app, so find out whose window it is before asking that app anything.
+        let t = identity(of: owner)
+        guard !t.needsAccess else { return t }
+        guard let e = hit(app(owner), p) else { return t }
+        var result = info(for: e)
+        result.processID = owner
+        return result
     }
 
     /// Which app this is and whether macOS lets us into it. Asks the app itself nothing.
     static func identity(of pid: pid_t) -> TargetInfo {
         let a = NSRunningApplication(processIdentifier: pid), id = a?.bundleIdentifier ?? ""
-        return TargetInfo(appName: a?.localizedName ?? "", bundleID: id, needsAccess: !AppAccess.covers(id))
+        return TargetInfo(appName: a?.localizedName ?? "", bundleID: id, needsAccess: !AppAccess.covers(id), processID: pid)
     }
 
-    /// Whose window is at `p`, from the window list alone.
-    static func owner(at p: CGPoint) -> pid_t? {
-        let front = NSWorkspace.shared.frontmostApplication?.processIdentifier
-        // The part of each display that the Dock and menu bar leave free, measured from the top left like everything else here.
+    /// The window a mouse press at `p` would go to, whichever app it belongs to. AppKit answers by the rules of a real press:
+    /// it passes over windows that let clicks through, such as another app's drawings or pointer, and counts every other one.
+    @MainActor public static func windowNumber(at p: CGPoint) -> Int {
         let top = NSScreen.screens.first?.frame.maxY ?? 0
-        let free = NSScreen.screens.map { CGRect(x: $0.visibleFrame.minX, y: top - $0.visibleFrame.maxY, width: $0.visibleFrame.width, height: $0.visibleFrame.height) }
-        return owner(at: p, windows: Window.all(), displays: DisplayInfo.all().map(\.bounds), free: free, me: ProcessInfo.processInfo.processIdentifier, front: front)
-            ?? NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.finder").first?.processIdentifier  // the desktop
+        return NSWindow.windowNumber(at: CGPoint(x: p.x, y: top - p.y - 0.5), belowWindowWithWindowNumber: 0)
+    }
+
+    @MainActor static func receiver(at p: CGPoint) -> Window? {
+        let n = windowNumber(at: p)
+        guard n > 0, let id = CGWindowID(exactly: n) else { return nil }
+        return (CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]])?.first.flatMap(Window.init)
+    }
+
+    /// Whose window that is. The menu bar belongs to the app in front.
+    @MainActor static func owner(at p: CGPoint) -> pid_t? {
+        guard let w = receiver(at: p) else { return nil }
+        guard w.owner == "Window Server" else { return w.pid }
+        return w.layer == 24 ? NSWorkspace.shared.frontmostApplication?.processIdentifier : nil
     }
 
     /// Where other apps have floating bars, so ours can sit clear of them.
@@ -162,38 +158,23 @@ public enum AX {
         }
     }
 
-    static func owner(at p: CGPoint, windows: [Window], displays: [CGRect], free: [CGRect], me: pid_t, front: pid_t?) -> pid_t? {
-        for w in windows where w.pid != me && w.layer >= 0 && w.frame.contains(p) {
-            if w.owner == "Window Server" {
-                if w.layer == 24 { return front }  // the menu bar belongs to the app in front
-                continue  // pointer and recording lights
-            }
-            // A see-through layer over the whole display, such as another app's drawings. Full-screen apps sit at layer 0.
-            if w.layer > 8, displays.contains(where: { w.frame.contains($0) }) {
-                if w.owner == "Dock", !free.contains(where: { $0.contains(p) }) { return w.pid }
-                continue
-            }
-            return w.pid
-        }
-        return nil
-    }
-
-    /// Where typing would go.
-    static func focused() -> TargetInfo {
-        if !AppAccess.coversEveryApp {
-            guard let front = NSWorkspace.shared.frontmostApplication else { return TargetInfo(needsAccess: true) }
-            let t = identity(of: front.processIdentifier)
-            if t.needsAccess { return t }
-        }
+    /// Panels can take the keyboard without becoming the front app. Only full access permits a system-wide query.
+    static func focusedPID() -> pid_t? {
+        guard AppAccess.coversEveryApp else { return NSWorkspace.shared.frontmostApplication?.processIdentifier }
         let system = AXUIElementCreateSystemWide()
         AXUIElementSetMessagingTimeout(system, timeout)
-        // Panels such as Spotlight take the keyboard without becoming the front app, so ask the system first.
-        let owner = (AppAccess.coversEveryApp ? element(system, kAXFocusedApplicationAttribute).map(pid(of:)) : nil) ?? NSWorkspace.shared.frontmostApplication?.processIdentifier
-        guard let owner else { return TargetInfo() }
-        let running = NSRunningApplication(processIdentifier: owner)
+        return element(system, kAXFocusedApplicationAttribute).map(pid(of:))
+    }
+
+    /// Check permission for the same process we actually query, even if focus changes mid-lookup.
+    static func focused() -> TargetInfo {
+        guard let owner = focusedPID(), owner > 0 else { return TargetInfo(needsAccess: true) }
+        let t = identity(of: owner)
+        guard !t.needsAccess else { return t }
         var result = element(app(owner), kAXFocusedUIElementAttribute).map(info(for:)) ?? TargetInfo()
-        result.appName = running?.localizedName ?? result.appName
-        result.bundleID = running?.bundleIdentifier ?? result.bundleID
+        result.processID = owner
+        if !t.appName.isEmpty { result.appName = t.appName }
+        if !t.bundleID.isEmpty { result.bundleID = t.bundleID }
         // Some apps do not label their password fields but do switch on secure input for them.
         if !SafetyPolicy.terminals.contains(result.bundleID.lowercased()), IsSecureEventInputEnabled(),
            let session = CGSessionCopyCurrentDictionary() as? [String: Any],
@@ -201,8 +182,8 @@ public enum AX {
         return result
     }
 
-    static func frontWindowTitle() -> String {
-        guard let front = NSWorkspace.shared.frontmostApplication, AppAccess.covers(front.bundleIdentifier ?? ""),  // looking must not raise a question
+    static func frontWindowTitle(_ front: NSRunningApplication?) -> String {
+        guard let front, AppAccess.covers(front.bundleIdentifier ?? ""),  // looking must not raise a question
               let w = element(app(front.processIdentifier), kAXFocusedWindowAttribute) else { return "" }
         return string(w, kAXTitleAttribute)
     }
@@ -221,8 +202,7 @@ public enum AX {
     ]
 
     /// A compact list of what is in the front window, with centres in picture pixels.
-    static func outline(mapper: DisplayMapper, limit: Int = 260, budget: TimeInterval = 1.2) -> String {
-        guard let front = NSWorkspace.shared.frontmostApplication else { return "No app is in front." }
+    static func outline(_ front: NSRunningApplication, mapper: DisplayMapper, limit: Int = 260, budget: TimeInterval = 1.2) -> String {
         guard AppAccess.covers(front.bundleIdentifier ?? "") else { return SafetyPolicy.noAccessText(front.localizedName ?? "") }
         let a = app(front.processIdentifier)
         // Chromium and Electron apps build their tree only once something asks for it.

@@ -1,6 +1,24 @@
 // A harmless window for testing the real engine. Everything that happens in it is written to a log file.
 import AppKit
 
+// "--cover kind x y width height" shows one plain window above others and nothing else, to test who gets a click there.
+// It closes when its input does.
+if CommandLine.arguments.count == 7, CommandLine.arguments[1] == "--cover" {
+    let kind = CommandLine.arguments[2], n = CommandLine.arguments[3...].compactMap(Double.init)
+    NSApplication.shared.setActivationPolicy(.accessory)
+    let w = NSPanel(contentRect: CGRect(x: n[0], y: NSScreen.screens[0].frame.maxY - n[1] - n[3], width: n[2], height: n[3]),
+                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+    w.level = NSWindow.Level(rawValue: kind == "base" ? 3 : 105)
+    w.hidesOnDeactivate = false
+    w.backgroundColor = kind == "base" ? .systemGray : .systemOrange
+    if kind == "through" { w.ignoresMouseEvents = true }
+    if kind == "glass" { w.isOpaque = false; w.backgroundColor = .clear; w.ignoresMouseEvents = false }  // invisible, yet takes clicks
+    w.orderFrontRegardless()
+    print("ready"); fflush(stdout)
+    Thread.detachNewThread { while readLine() != nil {}; exit(0) }
+    NSApplication.shared.run()
+}
+
 let logURL = URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : NSTemporaryDirectory() + "playground.log")
 FileManager.default.createFile(atPath: logURL.path, contents: nil)
 let log = try! FileHandle(forWritingTo: logURL)
@@ -25,6 +43,24 @@ final class Pad: NSView {
     override func rightMouseDown(with e: NSEvent) { note("pad right \(at(e))") }
     override func otherMouseDown(with e: NSEvent) { note("pad middle \(at(e))") }
     var dragged = 0
+}
+
+/// Reads keys one at a time, the way Calculator and many games do. It sees only the first character of each key press.
+final class Keypad: NSView {
+    var typed = ""
+    override var acceptsFirstResponder: Bool { true }
+    override func mouseDown(with e: NSEvent) { window?.makeFirstResponder(self); typed = ""; needsDisplay = true; note("keypad focus") }
+    override func keyDown(with e: NSEvent) {
+        guard let c = e.characters?.first else { return }
+        typed.append(c)
+        note("keypad key=\(c) code=\(e.keyCode) all=\(typed)")
+        needsDisplay = true
+    }
+    override func draw(_ r: NSRect) {
+        NSColor.systemPurple.withAlphaComponent(0.2).setFill()
+        NSBezierPath(roundedRect: bounds, xRadius: 8, yRadius: 8).fill()
+        ("Keypad  " + typed as NSString).draw(at: CGPoint(x: 10, y: 8), withAttributes: [.font: NSFont.boldSystemFont(ofSize: 14), .foregroundColor: NSColor.labelColor])
+    }
 }
 
 final class Delegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSTextViewDelegate, NSWindowDelegate {
@@ -64,6 +100,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate, NSTe
         let slider = NSSlider(value: 20, minValue: 0, maxValue: 100, target: self, action: #selector(slide(_:)))
         place(slider, 20, 295, 340, 24)
         place(NSButton(title: "Focus password", target: self, action: #selector(focusPassword)), 20, 335, 160, 32)
+        place(Keypad(), 20, 385, 340, 34)
         let list = NSTextView.scrollableTextView()
         let rows = list.documentView as! NSTextView
         rows.isEditable = false; rows.string = (1...200).map { "Row \($0)" }.joined(separator: "\n"); rows.font = .systemFont(ofSize: 14)
