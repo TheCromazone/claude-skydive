@@ -19,7 +19,9 @@ def check(name, ok, detail=""):
     print(("  ok    " if ok else "  FAIL  ") + name + (f"  ({detail})" if detail else ""), flush=True)
 
 play = subprocess.Popen([str(root / "dist/Skydive Playground.app/Contents/MacOS/Skydive Playground"), str(log)])
-relay = subprocess.Popen([str(root / "dist/Claude Skydive.app/Contents/Helpers/skydive-mcp")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+installed = Path("/Applications/Claude Skydive.app")
+app_path = installed if installed.exists() else root / "dist/Claude Skydive.app"
+relay = subprocess.Popen([str(app_path / "Contents/Helpers/skydive-mcp")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
 n = 0
 def rpc(method, params):
     global n; n += 1
@@ -48,7 +50,24 @@ def bring_forward():
 def act(*steps):
     # Stay inside the practice window: never send a click or a key while another app is in front.
     if "dev.claudeskydive.playground" not in front(): sys.exit("Stopped: the practice window is no longer in front.")
-    return call("act", steps=list(steps))
+    text, err, took = call("act", steps=list(steps))
+    # A no from the person ends the test. It must never try the same thing again.
+    if err and ("did not allow Claude Skydive" in text or "stopped this client" in text): sys.exit("Stopped: " + text.splitlines()[0])
+    return text, err, took
+def read_controls():
+    step = {"action": "read_controls"}
+    text, err, took = act(step)
+    # Only a grant for this app invalidates the first read and warrants one fresh attempt.
+    if err and text.startswith("1. read_controls: macOS allowed Skydive Playground. This step and the rest of the batch were skipped."):
+        text, err, retry = act(step)
+        took += retry
+    return text, err, took
+def cover(kind, x, y):
+    """A small window of another program over a point of the picture. "through" lets clicks pass, "solid" and the invisible "glass" take them."""
+    k = 1512 / w
+    p = subprocess.Popen([str(root / ".build/release/SkydivePlayground"), "--cover", kind, str(x * k - 14), str(y * k - 14), "28", "28"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    p.stdout.readline(); time.sleep(.4)
+    return p
 def tail(since): return log.read_text()[since:]
 def size(): return len(log.read_text())
 
@@ -63,7 +82,8 @@ try:
     w, h = map(int, re.search(r"Picture (\d+)x(\d+)", text).groups())
 
     print("If macOS asks whether Claude Skydive may control Skydive Playground, choose Allow Until Tomorrow.", flush=True)
-    text, err, took = act({"action": "read_controls"}); print(f"waited {took:.1f}s for the controls", flush=True)
+    text, err, took = read_controls(); print(f"waited {took:.1f}s for the controls", flush=True)
+    if err: sys.exit(text)
     (out / "controls.txt").write_text(text)
     at = {}
     for role, x, y, label in re.findall(r'(\w+) \[(-?\d+), (-?\d+)\](?: "([^"]*)")?', text):
@@ -84,6 +104,16 @@ try:
     check("shortcuts select and replace", tail(s).rstrip().endswith("field name=short"))
     s = size(); act({"action": "key", "text": "shift+Left", "repeat": 3}, {"action": "type", "text": "X"}); time.sleep(.2)
     check("shift-arrow selects with repeat", "field name=shX" in tail(s))
+
+    s = size(); words = "e\u0301 \U0001F44D\U0001F3FD \U0001F1E8\U0001F1E6 \U0001F469\u200D\U0001F469\u200D\U0001F467 \u6F22\u5B57 \u041F\u0440\u0438\u0432\u0435\u0442"
+    act({"action": "key", "text": "cmd+a"}, {"action": "type", "text": words}); time.sleep(.2)
+    check("types joined emoji, separate accents and other scripts exactly", tail(s).rstrip().endswith(f"field name={words}"))
+
+    # Like Calculator, the keypad takes one character for each key press. No buttons are clicked for the sum itself.
+    keypad = [name[0], round(name[1] + (402 - 83) * w / 1512)]
+    s = size(); act({"action": "left_click", "coordinate": keypad}, {"action": "type", "text": "17*23="}); time.sleep(.2)
+    keys = re.findall(r"keypad key=.*all=(.*)", tail(s))
+    check("types into a keypad, one key at a time", "keypad focus" in tail(s) and keys[-1:] == ["17*23="], f"got {keys[-1] if keys else None}")
 
     area = at["TextArea"]; long = "Line one\nLine two\twith a tab\n" + "The quick brown fox jumps over the lazy dog. " * 6
     s = size(); text, err, took = act({"action": "left_click", "coordinate": area}, {"action": "type", "text": long}); time.sleep(.3)
@@ -133,9 +163,18 @@ try:
     text, err, _ = act({"action": "zoom", "region": [name[0] - 100, name[1] - 40, name[0] + 100, name[1] + 40]}); check("zoom", not err)
     text, err, _ = act({"action": "draw", "clear": True}); check("clears drawings", not err)
 
-    times = []
+    for kind, lands in [("through", True), ("solid", False), ("glass", False)]:
+        c = cover(kind, *at["Button:Count"]); s = size()
+        text, err, _ = act({"action": "left_click", "coordinate": at["Button:Count"]}); time.sleep(.2)
+        c.stdin.close(); c.wait(); time.sleep(.3)
+        check(f"a click under a {kind} overlay {'lands' if lands else 'is held back'}", ("button Count" in tail(s)) == lands and err != lands, text.splitlines()[0][:110])
+
+    times, s = [], size()
     for _ in range(8):
-        _, _, took = act({"action": "left_click", "coordinate": at["Button:Count"]}); times.append(took)
+        text, err, took = act({"action": "left_click", "coordinate": at["Button:Count"]}); times.append(took)
+        if err: break
+    time.sleep(.2); landed = tail(s).count("button Count")
+    check("eight clicks in a row all land", landed == 8 and not err, f"{landed} landed" + (": " + text.splitlines()[0][:110] if err else ""))
     times.sort(); print(f"click + settled new picture: median {times[len(times)//2]:.2f}s, slowest {times[-1]:.2f}s")
 
     if "--by-hand" in sys.argv:

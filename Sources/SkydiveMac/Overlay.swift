@@ -14,6 +14,21 @@ extension InkColor {
     }
 }
 
+/// A non-activating panel may still own the keyboard after Return or Allow.
+/// Yielding is a separate step. Recheck the live state before moving anything.
+public enum PanelAction: Sendable {
+    case stop, writing, question, busy, yieldKeyboard, proceed
+
+    public static func decide(isKey: Bool, hasDraft: Bool, question: Bool, access: Bool, busy: Bool,
+                              mouseDown: Bool, ownsPoint: Bool = true, hasRoom: Bool = true) -> Self {
+        if question || access { return .question }
+        if isKey && hasDraft { return .writing }
+        if busy || mouseDown { return .busy }
+        guard ownsPoint, hasRoom else { return .stop }
+        return isKey ? .yieldKeyboard : .proceed
+    }
+}
+
 /// See-through layer over each display for Claude's drawings and the glow around its pointer.
 /// Clicks go straight through it.
 @MainActor public final class Overlay {
@@ -61,6 +76,14 @@ extension InkColor {
     public static func cocoa(_ r: CGRect) -> CGRect {
         let h = CGDisplayBounds(CGMainDisplayID()).height
         return CGRect(x: r.minX, y: h - r.maxY, width: r.width, height: r.height)
+    }
+
+    /// Keep the whole panel, including Stop, on its display and clear of other floating windows.
+    nonisolated public static func panelDestination(_ panel: CGRect, in visible: CGRect, avoiding others: [CGRect]) -> CGRect? {
+        let step = panel.height + 8
+        return [panel.offsetBy(dx: 0, dy: -step), panel.offsetBy(dx: 0, dy: step)].first { spot in
+            visible.contains(spot) && !others.contains(where: spot.intersects)
+        }
     }
 
     private func sheet(for d: DisplayInfo) -> Sheet {

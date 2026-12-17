@@ -12,6 +12,11 @@ import SkydiveMac
         var no = "No"
         var canAnswerInWords = true
     }
+    /// macOS is asking the person about one app, and Claude is waiting for the answer.
+    struct Access: Equatable {
+        var app: String
+        var stage: AccessQuestion.Stage
+    }
 
     private(set) var phase = Phase.idle
     private(set) var status = ""
@@ -22,6 +27,9 @@ import SkydiveMac
     private(set) var micOn = false
     private(set) var micReady = false
     private(set) var question: Question?
+    private(set) var access: Access?
+    /// What the person said no to. It is not asked again until they choose to.
+    private(set) var refused: [Refusal] = []
     private(set) var usage = TokenUsage()
     private(set) var firstAction: Double?
     /// The connected app that is using the Mac, if any.
@@ -46,13 +54,22 @@ import SkydiveMac
     @ObservationIgnored private var server: LocalServer!
     @ObservationIgnored private var hotKey: HotKey!
     @ObservationIgnored private var pendingAnswer: CheckedContinuation<Bool, Never>?
-    @ObservationIgnored private var rest: Task<Void, Never>?
+    @ObservationIgnored private var watch: WatchTimer!
     @ObservationIgnored private let shared = Shared()
+    @ObservationIgnored private let refusals = Refusals()
+    /// Who `guest` really is.
+    @ObservationIgnored private var visitor: Requester?
+    @ObservationIgnored private var personSaidNo = false
+    /// Their own requests that have not started yet.
+    @ObservationIgnored private var requests: [String] = []
     @ObservationIgnored var showPanel: () -> Void = {}
     @ObservationIgnored var hidePanel: () -> Void = {}
     @ObservationIgnored var focusPanel: () -> Void = {}
     @ObservationIgnored var isPanelVisible: () -> Bool = { false }
     @ObservationIgnored var openSetup: () -> Void = {}
+    /// Moves the panel off macOS's own question.
+    @ObservationIgnored var keepClear: (CGRect) -> Void = { _ in }
+    @ObservationIgnored var giveWay: () -> Void = {}
 
     /// Values read from other threads.
     private final class Shared: @unchecked Sendable {
@@ -72,18 +89,28 @@ import SkydiveMac
         flight = Flight(client: client ?? AnthropicClient { again in
             if let t = await console.token(fresh: again) { return .token(t) }
             return KeyStore.load().map(Credential.key)
-        }, cockpit: engine, config: prefs.flight) { [weak self] e in
+        }, cockpit: engine, config: prefs.flight, refusals: refusals) { [weak self] e in
             Task { @MainActor in self?.handle(e) }
         }
         ears = Ears { [weak self] e in Task { @MainActor in self?.handle(e) } }
         engine.onApproval = { [weak self] r in await self?.ask(Question(text: r.question)) ?? false }
+        engine.onAccess = { [weak self] app, stage in
+            DispatchQueue.main.async { MainActor.assumeIsolated { self?.accessChanged(app.appName, stage) } }  // in order
+        }
         engine.hands.onDoubleEscape = { [weak self] in Task { @MainActor in self?.stop() } }
         voice.onSpeaking = { [weak self] on in self?.ears.mute(on) }
+        watch = WatchTimer(.init(guest: { [weak self] in self?.guest == nil ? nil : self?.visitor }, start: { [weak self] in self?.guestStarts() },
+                                 pause: { [weak self] in self?.guestPauses() }, stop: { [weak self] in await self?.stopWatching() }))
         let engine = self.engine, shared = self.shared, options = prefs.engine
-        server = LocalServer { [weak self] in
-            MCPSession(cockpit: engine, policy: { shared.policy }, hooks: .init(
-                authorize: { [weak self] client in await self?.welcome(client) ?? false },
+        let refusals = self.refusals
+        refusals.onChange = { [weak self] all in DispatchQueue.main.async { MainActor.assumeIsolated { self?.refused = all } } }
+        server = LocalServer { [weak self] id in
+            MCPSession(id: id, cockpit: engine, policy: { shared.policy }, refusals: refusals, hooks: .init(
+                authorize: { [weak self] client in await self?.welcome(client) ?? .busy },
                 status: { [weak self] s in Task { @MainActor in self?.guestStatus(s) } },
+                begin: { [weak self] client in await self?.watch.begin(client) ?? false },
+                end: { [weak self] in await self?.watch.end() },
+                mayLetGo: { [weak self] client in await self?.mayLetGo(client) ?? true },
                 isTaken: { shared.busy }))
         }
         server.onClientCount = { [weak self] n in Task { @MainActor in self?.guestsChanged(n) } }
@@ -163,7 +190,7 @@ import SkydiveMac
         if micOn { toggleMic() }
         voice.hush()
         hidePanel()
-        rested(after: 0)
+        watch.stop(after: .zero)
     }
 
     func send(_ text: String) {
@@ -180,18 +207,30 @@ import SkydiveMac
             return show(problem: "Claude Skydive needs two permissions before it can fly.")
         }
         voice.hush()
+        refusals.drop { $0 == .person }  // a new request of their own is a fresh start
         if !isWorking { overlay.clear(animated: true) }
         begin()
         shared.busy = true
-        if guest != nil { guest = nil; let s = server!; Task { await s.haltAll() } }
         engine.hands.forgive()
-        let flight = self.flight!
-        Task { await flight.submit(text) }
+        handOver(text)
+    }
+
+    /// One at a time: what a connected app was doing ends, and it lets go, before their own request starts.
+    private func handOver(_ text: String) {
+        let hadGuest = guest != nil
+        guest = nil
+        requests.append(text)
+        Task {
+            if hadGuest { await server.haltAll() }
+            await watch.untilFree()
+            if hadGuest { await engine.releaseEverything() }
+            while !requests.isEmpty { await flight.submit(requests.removeFirst()) }  // none are left after Stop
+        }
     }
 
     private func begin() {
-        rest?.cancel()
-        if NSApp.isActive { NSApp.deactivate() }  // our settings window must not be what Claude types into
+        watch.keepOn()
+        giveWay()  // our own windows must not be what Claude types into
         engine.hands.start()
         overlay.setGlow(true)
         phase = .working
@@ -204,7 +243,12 @@ import SkydiveMac
         voice.hush()
         let flight = self.flight!, server = self.server!
         Task { await flight.stop(); await server.haltAll() }
-        if guest != nil { guest = nil; finish(.done, "Stopped.") }
+        if guest != nil {
+            if let visitor { refusals.add(Refusal(requester: visitor)) }  // or its next try would ask again at once
+            guest = nil
+            finish(.done, "Stopped.")
+        }
+        if !requests.isEmpty { requests = []; finish(.done, "Stopped.") }
     }
 
     func newConversation() {
@@ -236,27 +280,24 @@ import SkydiveMac
         status = ""
         overlay.setGlow(false)
         engine.hands.stop()
-        rested(after: 20)
+        watch.stop(after: .seconds(20))
     }
 
     private func show(problem: String) { phase = .problem; reply = problem; status = "" }
 
     /// Watching the screen costs power and shows the system's recording light, so it runs only around use.
     private func wake() {
-        rest?.cancel()
         let engine = self.engine, console = self.console
         Task { await engine.warmUp() }
         Task { _ = await console.token() }  // ready before the first request needs it
-        if !isWorking { rested(after: 60) }
+        if !isWorking { watch.stop(after: .seconds(60)) }
     }
 
-    private func rested(after seconds: Double) {
-        rest?.cancel()
-        let engine = self.engine
-        rest = Task {
-            try? await Task.sleep(for: .seconds(seconds))
-            if !Task.isCancelled { await engine.coolDown() }
-        }
+    private func stopWatching() async {
+        guard !shared.busy else { return }
+        if isWorking { (phase, status) = (.idle, "") }  // a connected app that has had nothing to do for a while
+        engine.hands.stop()
+        await engine.coolDown()
     }
 
     // MARK: Questions
@@ -264,13 +305,14 @@ import SkydiveMac
     private func ask(_ q: Question) async -> Bool {
         pendingAnswer?.resume(returning: false)
         pendingAnswer = nil
-        showPanel()
+        personSaidNo = false
         question = q
-        NSSound(named: "Pop")?.play()
+        callForAttention()
         return await withCheckedContinuation { pendingAnswer = $0 }
     }
 
-    func answer(_ yes: Bool) {
+    func answer(_ yes: Bool, byPerson: Bool = true) {
+        if question != nil { personSaidNo = byPerson && !yes }
         question = nil
         let c = pendingAnswer
         pendingAnswer = nil
@@ -284,44 +326,70 @@ import SkydiveMac
         answer(yes)
     }
 
-    // MARK: Connected apps
-
-    private func welcome(_ client: String) async -> Bool {
-        guard !isWorking else { return false }
-        let ok = await ask(Question(text: "Let “\(client)” see and use this Mac until it disconnects?", yes: "Allow", no: "Don’t allow", canAnswerInWords: false))
-        guard ok else { return false }
-        guest = client
-        request = client
-        begin()
-        return true
+    private func callForAttention() {
+        showPanel()
+        NSSound(named: "Glass")?.play()
+        NSApp.requestUserAttention(.criticalRequest)  // the Dock icon bounces until the person comes
     }
 
-    private func guestStatus(_ s: String) {
-        guard guest != nil else { return }
-        status = s
-        guard s.hasPrefix("Waiting for"), question == nil else {
-            rest?.cancel()
-            phase = .working
-            overlay.setGlow(true)
-            return
-        }
-        // A connected app can stay connected all day. Stop watching the screen while it has nothing to do.
+    private func accessChanged(_ app: String, _ stage: AccessQuestion.Stage?) {
+        guard let stage else { access = nil; return }
+        let isNew = access == nil
+        access = Access(app: app.isEmpty ? "this app" : app, stage: stage)
+        if isNew || stage == .missing { callForAttention() }
+        if case .shown(let frame) = stage { keepClear(frame) }
+    }
+
+    func showMacOSQuestion() { AccessQuestion.bringForward() }
+    func askMacOSAgain() { engine.askAgain() }
+    func refuseAccess() { engine.refuseAccess() }
+
+    /// Asks nothing by itself: the next time it is needed, the question comes back.
+    func letAskAgain(_ r: Refusal) {
+        guard NSApp.currentEvent?.cgEvent?.getIntegerValueField(.eventSourceUserData) != Pilot.tag else { return }
+        refusals.lift(r)
+    }
+    func openAccessibilitySettings() { NSWorkspace.shared.open(Permission.accessibility.settingsURL) }
+
+    // MARK: Connected apps
+
+    private func welcome(_ client: Requester) async -> MCPSession.Welcome {
+        let q = Question(text: "Let “\(client.name)” see and use this Mac until it disconnects?", yes: "Allow", no: "Don’t allow", canAnswerInWords: false)
+        guard let ok = await watch.admit(unless: { isWorking }, ask: { await ask(q) }, take: {
+            (guest, visitor, request) = (client.name, client, client.name)
+            begin()
+            watch.stop(after: WatchTimer.patience)  // in case it is gone and never calls
+        }) else { return .busy }
+        guard ok else { return personSaidNo ? .refused : .busy }
+        await engine.releaseEverything()  // what the one before still held
+        return .allowed
+    }
+
+    /// Only for what it held itself.
+    private func mayLetGo(_ client: Requester) -> Bool { guest == nil ? !shared.busy : visitor == client }
+
+    private func guestStarts() {
+        if question?.canAnswerInWords == false { answer(false, byPerson: false) }  // one who wants in has to try again later
+        engine.hands.start()
+        overlay.setGlow(true)
+        (phase, status) = (.working, "Looking")
+    }
+
+    private func guestPauses() {
         overlay.setGlow(false)
-        rest?.cancel()
-        let engine = self.engine
-        rest = Task {
-            try? await Task.sleep(for: .seconds(30))
-            guard !Task.isCancelled else { return }
-            (phase, status) = (.idle, "")
-            engine.hands.stop()
-            await engine.coolDown()
-        }
+        status = "Waiting for \(guest ?? "")"
+    }
+
+    /// Words only. They arrive a little late, sometimes after the call or after Stop.
+    private func guestStatus(_ s: String) {
+        if guest != nil, watch.isInUse { status = s }
     }
 
     private func guestsChanged(_ n: Int) {
         guests = n
+        refusals.drop { $0 != .person && !Peer.isRunning($0.id) }
         guard n == 0 else { return }
-        if question?.canAnswerInWords == false { answer(false) }
+        if question?.canAnswerInWords == false { answer(false, byPerson: false) }
         if guest != nil { let name = guest!; guest = nil; finish(.done, "\(name) disconnected.") }
     }
 
@@ -357,7 +425,8 @@ import SkydiveMac
     // MARK: Pictures for tests and the README
 
     func pose(phase: Phase, status: String = "", request: String = "", reply: String = "", question: Question? = nil, mic: Bool = false, hearing: String = "",
-              guest: String? = nil, account: Account = .key) {
+              guest: String? = nil, account: Account = .key, access: Access? = nil, refused: [Refusal] = []) {
+        (self.access, self.refused) = (access, refused)
         (self.phase, self.status, self.request, self.reply, self.question) = (phase, status, request, reply, question)
         (micOn, micReady, self.hearing, self.guest, self.account) = (mic, mic, hearing, guest, account)
         level = mic ? 0.05 : 0

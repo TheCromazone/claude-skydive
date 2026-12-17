@@ -282,7 +282,7 @@ struct SetupView: View {
                     .foregroundStyle(.secondary).multilineTextAlignment(.center)
             }
             VStack(spacing: 10) {
-                row(.accessibility, "cursorarrow.click.2", "Accessibility", "To use the mouse and keyboard")
+                row(.accessibility, "cursorarrow.click.2", SafetyPolicy.controlPane, "To use the mouse and keyboard")
                 row(.screen, "rectangle.dashed.badge.record", "Screen Recording", "To see what you see, only while it’s in use")
                 if granted[.accessibility] == true, fixed == nil, granted[.input] != true || !AppAccess.coversEveryApp {
                     row(.input, "hand.raised", "Input Monitoring", "To notice when you take over or press Esc twice")

@@ -11,25 +11,61 @@ public final class Hands: @unchecked Sendable {
         var driftStart = ContinuousClock.now
         var buttonsDown = 0
         var lastEscape: ContinuousClock.Instant?
+        var lapses = 0
+    }
+    /// macOS's side of the watch. Tests bring their own.
+    final class Tap {
+        let isOn: () -> Bool, turnOn: () -> Void, close: () -> Void
+        init(isOn: @escaping () -> Bool, turnOn: @escaping () -> Void, close: @escaping () -> Void) { (self.isOn, self.turnOn, self.close) = (isOn, turnOn, close) }
     }
     private let lock = NSLock()
     private var state = State()
-    private var tap: CFMachPort?
-    private var source: CFRunLoopSource?
+    private var tap: Tap?
+    private let isAllowed: () -> Bool, open: (Hands) -> Tap?
     /// Called when the person presses Escape twice within a second.
     public var onDoubleEscape: (@Sendable () -> Void)?
+    /// Called when the watch ends or has missed something, with how often that has happened.
+    var onLapse: (@Sendable (Int) -> Void)?
     /// Mouse events over our own panel are the person using the app, not taking over the Mac.
     public var isOwnPanel: (@Sendable (CGPoint) -> Bool)?
 
     public static let quiet = Duration.milliseconds(900)
 
-    public init() {}
+    public convenience init() { self.init(isAllowed: { Permission.accessibility.isGranted || Permission.input.isGranted }, open: Self.listen) }
+    init(isAllowed: @escaping () -> Bool, open: @escaping (Hands) -> Tap?) { (self.isAllowed, self.open) = (isAllowed, open) }
 
-    public var isWatching: Bool { lock.withLock { tap != nil } }
+    /// Whether macOS still says what the person does. It can stop at any time, such as when the permission is taken away.
+    public var isWatching: Bool {
+        guard let tap = lock.withLock({ tap }) else { return false }
+        if isAllowed(), tap.isOn() { return true }
+        drop(tap)
+        return false
+    }
 
-    /// Needs Accessibility permission. Safe to call again after it has been granted.
+    /// Needs Accessibility or Input Monitoring permission, and never asks for it. Without it macOS may still agree,
+    /// but leaves out the keyboard, and with it Escape.
     @discardableResult public func start() -> Bool {
         if isWatching { return true }
+        guard isAllowed(), let new = open(self) else { return false }
+        lock.withLock { tap = new }
+        return isWatching
+    }
+
+    public func stop() { drop(lock.withLock { tap }) }
+
+    /// From here on nobody knows what the person does, so steps that are still running must not count on them being away.
+    private func drop(_ old: Tap?) {
+        guard let old, let n = lock.withLock({ () -> Int? in
+            guard tap === old else { return nil }
+            tap = nil
+            (state.count, state.lapses) = (state.count + 1, state.lapses + 1)
+            return state.lapses
+        }) else { return }
+        old.close()
+        onLapse?(n)
+    }
+
+    private static func listen(_ me: Hands) -> Tap? {
         var mask: CGEventMask = 0
         for t: CGEventType in [.mouseMoved, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp,
                                .leftMouseDragged, .rightMouseDragged, .scrollWheel, .keyDown, .flagsChanged] {
@@ -39,23 +75,24 @@ public final class Hands: @unchecked Sendable {
                                            callback: { _, type, event, me in
             if let me { Unmanaged<Hands>.fromOpaque(me).takeUnretainedValue().handle(type, event) }
             return Unmanaged.passUnretained(event)
-        }, userInfo: Unmanaged.passUnretained(self).toOpaque()) else { return false }
+        }, userInfo: Unmanaged.passUnretained(me).toOpaque()) else { return nil }
         let src = CFMachPortCreateRunLoopSource(nil, port, 0)
         CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
         CGEvent.tapEnable(tap: port, enable: true)
-        lock.withLock { tap = port; source = src }
-        return true
-    }
-
-    public func stop() {
-        let (port, src) = lock.withLock { defer { tap = nil; source = nil }; return (tap, source) }
-        if let port { CGEvent.tapEnable(tap: port, enable: false); CFMachPortInvalidate(port) }
-        if let src { CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes) }
+        return Tap(isOn: { CFMachPortIsValid(port) && CGEvent.tapIsEnabled(tap: port) }, turnOn: { CGEvent.tapEnable(tap: port, enable: true) }, close: {
+            CGEvent.tapEnable(tap: port, enable: false)
+            CFMachPortInvalidate(port)
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), src, .commonModes)
+        })
     }
 
     func handle(_ type: CGEventType, _ e: CGEvent) {
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-            if let port = lock.withLock({ tap }) { CGEvent.tapEnable(tap: port, enable: true) }
+            // What the person did meanwhile was missed.
+            let (tap, n) = lock.withLock { (state.count, state.lapses) = (state.count + 1, state.lapses + 1); return (tap, state.lapses) }
+            log.notice("macOS paused the take-over watch")
+            tap?.turnOn()
+            onLapse?(n)
             return
         }
         if e.getIntegerValueField(.eventSourceUserData) == Pilot.tag { return }
@@ -96,7 +133,9 @@ public final class Hands: @unchecked Sendable {
         if escaped { onDoubleEscape?() }
     }
 
-    public var count: Int { lock.withLock { state.count } }
+    /// Goes up with each use, and with each lapse: the watch ending or missing something.
+    public var count: Int { _ = isWatching; return lock.withLock { state.count } }
+    var lapses: Int { _ = isWatching; return lock.withLock { state.lapses } }
 
     /// Forgets recent activity, such as pressing Return to send a request.
     public func forgive() { lock.withLock { state.last = nil; state.buttonsDown = 0 } }

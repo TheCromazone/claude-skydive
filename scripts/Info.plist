@@ -15,7 +15,6 @@
 	<key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
 	<key>LSMinimumSystemVersion</key><string>26.0</string>
 	<key>LSMultipleInstancesProhibited</key><true/>
-	<key>LSUIElement</key><true/>
 	<key>NSHighResolutionCapable</key><true/>
 	<key>NSMicrophoneUsageDescription</key><string>Lets you talk to Claude. Your speech is turned into text on this Mac, and the audio is never sent or saved.</string>
 	<key>NSSpeechRecognitionUsageDescription</key><string>Turns what you say into text on this Mac.</string>

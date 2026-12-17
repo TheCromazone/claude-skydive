@@ -51,7 +51,7 @@ enum QA {
         let m = AppModel(live: false, prefs: Prefs())
         func shoot(_ name: String, _ w: NSWindow) async {
             w.orderFrontRegardless()
-            try? await Task.sleep(for: .milliseconds(900))
+            try? await Task.sleep(for: .milliseconds(1400))
             // An app may photograph its own windows without Screen Recording permission.
             do {
                 let content = try await SCShareableContent.currentProcess
@@ -72,6 +72,12 @@ enum QA {
             m.pose(phase: .idle); await shoot("panel-idle" + tail, panel)
             m.pose(phase: .working, status: "Typing", request: "x", reply: "I’ll add those three dates to your calendar, starting with the dentist."); await shoot("panel-working" + tail, panel)
             m.pose(phase: .working, status: "Waiting for you", question: .init(text: "Click “Send” in Mail?"), mic: true); await shoot("panel-question" + tail, panel)
+            let spotify = { (s: AccessQuestion.Stage) in m.pose(phase: .working, status: "Waiting for you to allow Spotify", access: .init(app: "Spotify", stage: s)) }
+            spotify(.shown(.zero)); await shoot("panel-allow-app" + tail, panel)
+            spotify(.missing); await shoot("panel-allow-app-missing" + tail, panel)
+            m.pose(phase: .idle, question: .init(text: "Let “Claude Code” see and use this Mac until it disconnects?", yes: "Allow", no: "Don’t allow", canAnswerInWords: false)); await shoot("panel-connect" + tail, panel)
+            let code = Requester(id: "1", name: "Claude Code")
+            m.pose(phase: .done, reply: "Stopped.", refused: [Refusal(requester: code, app: TargetInfo(appName: "Spotify", bundleID: "com.spotify.client")), Refusal(requester: code)]); await shoot("panel-refused" + tail, panel)
             m.pose(phase: .idle, mic: true, hearing: "Find the cheapest flight to Denver on"); await shoot("panel-listening" + tail, panel)
             m.pose(phase: .problem, reply: "You’ve hit your Claude API rate limit. Try again in a moment."); await shoot("panel-problem" + tail, panel)
             m.pose(phase: .done, reply: String(repeating: "A long answer that goes on for a while to check that it scrolls. ", count: 14)); await shoot("panel-long" + tail, panel)

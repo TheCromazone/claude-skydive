@@ -1,5 +1,6 @@
 #!/bin/zsh
-# Builds dist/Claude Skydive.app. Usage: scripts/build-app.sh [--playground]
+# Builds dist/Claude Skydive.app. Usage: scripts/build-app.sh [--install] [--playground]
+# --install moves the app to the Applications folder, so there is only ever one copy.
 set -euo pipefail
 cd "${0:A:h}/.."
 
@@ -20,15 +21,19 @@ mkdir -p "$set_dir"
 "$bin/ClaudeSkydive" --icon "$set_dir"
 iconutil -c icns "$set_dir" -o "$app/Contents/Resources/AppIcon.icns"
 
-# SIGN_IDENTITY can name a Developer ID. Without one the app is signed for this Mac only, and macOS asks
-# for its permissions again after each rebuild.
-identity="${SIGN_IDENTITY:--}"
+# SIGN_IDENTITY can name a Developer ID. Otherwise a certificate called "Claude Skydive Local Signing" in the login
+# keychain is used if there is one. With neither, every build counts as a new app and macOS forgets its permissions.
+identity="${SIGN_IDENTITY:-}"
+if [[ -z "$identity" ]]; then
+  identity="$(security find-identity -p codesigning | awk '/"Claude Skydive Local Signing"/ { print $2; exit }')"
+fi
+identity="${identity:--}"
 codesign --force --options runtime --sign "$identity" "$app/Contents/Helpers/skydive-mcp"
 codesign --force --options runtime --entitlements scripts/app.entitlements --sign "$identity" "$app"
 codesign --verify --strict "$app"
 echo "Built $app"
 
-if [[ "${1:-}" == "--playground" ]]; then
+if (( ${argv[(Ie)--playground]} )); then
   swift build -c release --product SkydivePlayground
   play="dist/Skydive Playground.app"
   rm -rf "$play"
@@ -39,6 +44,16 @@ if [[ "${1:-}" == "--playground" ]]; then
   plutil -insert CFBundleName -string "Skydive Playground" "$play/Contents/Info.plist"
   plutil -insert CFBundleExecutable -string "Skydive Playground" "$play/Contents/Info.plist"
   plutil -insert CFBundlePackageType -string APPL "$play/Contents/Info.plist"
-  codesign --force --sign - "$play"
+  codesign --force --sign "$identity" "$play"
   echo "Built $play"
+fi
+
+if (( ${argv[(Ie)--install]} )); then
+  place="/Applications/Claude Skydive.app"
+  if pgrep -xq "Claude Skydive"; then echo "Quit Claude Skydive first, then run this again."; exit 1; fi
+  rm -rf "$place"
+  ditto "$app" "$place"
+  codesign --verify --strict "$place"
+  rm -rf "$app"
+  echo "Installed $place"
 fi

@@ -4,6 +4,18 @@ import Foundation
 public struct TargetInfo: Sendable, Equatable {
     public var appName: String
     public var bundleID: String
+    public var processID: Int32?
+    /// For a drag, the source alone cannot identify what will receive the drop.
+    public struct DragDestination: Sendable, Equatable {
+        let bundleID: String, processID: Int32?, role: String, label: String, isSecure: Bool
+        public init(_ drop: TargetInfo) {
+            bundleID = drop.bundleID; processID = drop.processID
+            role = drop.role; label = drop.label; isSecure = drop.isSecure
+        }
+    }
+    public var dragDestination: DragDestination?
+    /// A panel check can stop keyboard input before we look up the focused app.
+    public private(set) var panelRefusal: String?
     public var role: String
     public var label: String
     public var isSecure: Bool
@@ -11,9 +23,19 @@ public struct TargetInfo: Sendable, Equatable {
     public var needsAccess: Bool
 
     public init(appName: String = "", bundleID: String = "", role: String = "", label: String = "", isSecure: Bool = false,
-                needsAccess: Bool = false) {
+                needsAccess: Bool = false, processID: Int32? = nil) {
         self.appName = appName; self.bundleID = bundleID; self.role = role; self.label = label; self.isSecure = isSecure
-        self.needsAccess = needsAccess
+        self.needsAccess = needsAccess; self.processID = processID
+    }
+
+    public static func stoppedByPanel(_ reason: String) -> Self {
+        var target = Self(appName: "Claude Skydive", bundleID: SafetyPolicy.ownBundleID)
+        target.panelRefusal = reason
+        return target
+    }
+
+    func sameApp(as other: TargetInfo) -> Bool {
+        !bundleID.isEmpty && bundleID.lowercased() == other.bundleID.lowercased() && processID == other.processID
     }
 }
 
@@ -37,13 +59,16 @@ public struct SafetyPolicy: Sendable, Equatable {
         self.asksBeforeRiskyActions = asksBeforeRiskyActions
     }
 
+    static let ownBundleID = "dev.claudeskydive.app"
+    static let ownWindow = "A Claude Skydive window covers that point but is hidden in the picture. Ask the person to move the panel or window clear."
+
     /// Password managers, and Claude's own apps, so Claude can never approve its own permission prompts.
     public static let defaultBlockedApps: Set<String> = [
         "com.apple.passwords", "com.apple.keychainaccess", "com.1password.1password", "com.agilebits.onepassword7",
         "com.bitwarden.desktop", "com.dashlane.dashlanephonefinal", "com.lastpass.lastpassmacdesktop",
         "com.apple.securityagent", "com.apple.localauthentication.uiagent",
         "com.apple.usernotificationcenter", "com.apple.accessibility.universalaccessauthwarn",  // macOS permission questions
-        "com.anthropic.claudefordesktop", "dev.claudeskydive.app",
+        "com.anthropic.claudefordesktop", ownBundleID,
     ]
 
     public static let terminals: Set<String> = [
@@ -90,8 +115,18 @@ public struct SafetyPolicy: Sendable, Equatable {
 
     public func review(_ action: ComputerAction, target: TargetInfo) -> Review {
         if action.isPassive { return .allow }
+        if let reason = target.panelRefusal { return .block(reason) }
         if isBlocked(bundleID: target.bundleID) {
             let name = target.appName.isEmpty ? "That app" : target.appName
+            switch action {
+            case .type, .key, .hold:
+                if target.bundleID.lowercased() == Self.ownBundleID {
+                    return .block("Claude Skydive has keyboard focus. Ask the person to focus the intended app.")
+                }
+                return .block("\(name) has keyboard focus and is on the blocked list. Check which app is in front.")
+            default:
+                if target.bundleID.lowercased() == Self.ownBundleID { return .block(Self.ownWindow) }
+            }
             return .block("\(name) is on the blocked list, so Claude Skydive will not touch it.")
         }
         // Without access there is no telling “Send” from “Cancel”, or a name field from a password field.
@@ -124,11 +159,20 @@ public struct SafetyPolicy: Sendable, Equatable {
     public static let keysHidden = "A password field has focus. macOS hides the keyboard from Claude Skydive until it loses focus, so the person could "
         + "not stop it with Esc, and it will not touch anything. Ask them to finish there or click somewhere else, then go on."
 
+    static func accessDeclined(to target: TargetInfo, by requester: Requester) -> String {
+        "The person did not allow Claude Skydive to control \(target.appName.isEmpty ? "this app" : target.appName). Do not retry it or look for another way in; "
+            + "ask what they want instead." + (requester == .person ? "" : " " + askAgain)
+    }
+    static let askAgain = "If they change their mind, they press “Let It Ask Again” in the Claude Skydive panel."
     static func noAccess(to target: TargetInfo) -> String { noAccessText(target.appName) }
     public static func noAccessText(_ app: String) -> String {
         let name = app.isEmpty ? "this app" : app
-        return "macOS has not allowed Claude Skydive to control \(name). Ask the person to allow it in the macOS message, or in "
-            + "System Settings, Privacy & Security, Accessibility. Do not look for another way in."
+        return "macOS has not allowed Claude Skydive to control \(name). Ask the person to add \(name) to Claude Skydive’s apps in "
+            + "System Settings, Privacy & Security, \(controlPane). Do not look for another way in."
+    }
+    /// What System Settings calls the permission to use other apps. macOS 27.3 renamed it for apps that are not assistive technology.
+    public static var controlPane: String {
+        if #available(macOS 27.3, *) { "System & App Protection Override" } else { "Accessibility" }
     }
 
     private func ask(_ question: String, because _: String = "") -> Review {

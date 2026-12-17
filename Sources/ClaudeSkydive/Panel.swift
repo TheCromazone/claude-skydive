@@ -38,6 +38,8 @@ final class PillPanel: NSPanel {
         contentView = host
         let frames = self.frames
         model.engine.isOwnPanel = { frames.contains($0) }
+        model.engine.panelAction = { [weak self] in self?.plan(at: $0).action ?? .stop }
+        model.engine.movePanelIfSafe = { [weak self] in self?.moveClear(of: $0) ?? false }
         model.engine.hands.isOwnPanel = { frames.contains($0) }
         model.engine.yieldKeyboard = { [weak self] in self?.yieldKeyboard() ?? false }
     }
@@ -68,7 +70,44 @@ final class PillPanel: NSPanel {
         note()
     }
 
+    /// Moves off `window`, given in global top-left coordinates. The panel floats above ordinary windows, so it must not cover macOS's question.
+    func keepClear(of window: CGRect) {
+        let top = NSScreen.screens.first?.frame.maxY ?? 0
+        let w = CGRect(x: window.minX, y: top - window.maxY, width: window.width, height: window.height).insetBy(dx: -8, dy: -8)
+        guard isVisible, frame.intersects(w), let v = (NSScreen.screens.first { $0.frame.intersects(w) } ?? screen)?.visibleFrame else { return }
+        let room = CGSize(width: Self.width, height: max(frame.height, 260))  // the card can grow
+        let spots = [CGPoint(x: frame.minX, y: w.minY), CGPoint(x: frame.minX, y: w.maxY + room.height),
+                     CGPoint(x: w.minX - room.width, y: frame.maxY), CGPoint(x: w.maxX, y: frame.maxY)]
+        guard let spot = spots.first(where: { v.contains(CGRect(x: $0.x, y: $0.y - room.height, width: room.width, height: room.height)) }) else { return }
+        setFrameTopLeftPoint(spot)
+        note()
+    }
+
     func takeKeyboard() { makeKeyAndOrderFront(nil); note() }
+
+    /// nil checks only the keyboard. For a covered click also require our exact window and a safe destination.
+    private func plan(at point: CGPoint?) -> (action: PanelAction, spot: CGRect?) {
+        var ownsPoint = true, spot: CGRect?
+        if let point {
+            ownsPoint = model.isWorking && isVisible && frames.contains(point) && windowNumber > 0 && AX.windowNumber(at: point) == windowNumber
+            if ownsPoint, let visible = screen?.visibleFrame {
+                spot = Overlay.panelDestination(frame, in: visible, avoiding: AX.otherFloatingPanels().map(Overlay.cocoa))
+            }
+        }
+        let composing = (firstResponder as? NSTextView)?.hasMarkedText() == true
+        let action = PanelAction.decide(isKey: isKeyWindow, hasDraft: !model.draft.isEmpty || composing,
+                                        question: model.question != nil, access: model.access != nil,
+                                        busy: model.engine.hands.isBusy, mouseDown: NSEvent.pressedMouseButtons != 0,
+                                        ownsPoint: ownsPoint, hasRoom: point == nil || spot != nil)
+        return (action, spot)
+    }
+
+    private func moveClear(of point: CGPoint) -> Bool {
+        let (action, destination) = plan(at: point)
+        guard action == .proceed, let spot = destination else { return false }
+        setFrameOrigin(spot.origin)
+        return frame == spot && !isKeyWindow && !Overlay.cocoa(frame).contains(point)
+    }
 
     /// Hands typing back to the person's app before Claude types.
     func yieldKeyboard() -> Bool {
@@ -121,7 +160,11 @@ struct PillView: View {
             .padding(.horizontal, 12)
             .frame(height: 56)
             if let q = model.question { questionView(q) }
-            else if !model.reply.isEmpty || !model.hearing.isEmpty { words }
+            else if let a = model.access { accessView(a) }
+            else {
+                if !model.reply.isEmpty || !model.hearing.isEmpty { words }
+                refusals
+            }
         }
         .glassEffect(.regular, in: .rect(cornerRadius: 28))
         .padding(10)
@@ -131,6 +174,8 @@ struct PillView: View {
         .frame(maxHeight: .infinity, alignment: .top)
         .onChange(of: model.focusRequests) { typing = true }
         .animation(.smooth(duration: 0.18), value: model.question)
+        .animation(.smooth(duration: 0.18), value: model.access)
+        .animation(.smooth(duration: 0.18), value: model.refused)
     }
 
     private var field: some View {
@@ -140,7 +185,7 @@ struct PillView: View {
                 .font(.system(size: 15))
                 .focused($typing)
                 .onSubmit { let t = model.draft; model.draft = ""; model.send(t) }
-            if model.isWorking, !model.status.isEmpty {
+            if model.isWorking, !model.status.isEmpty, model.question == nil, model.access == nil {  // the card says it better
                 HStack(spacing: 5) {
                     if let g = model.guest { Text(g).fontWeight(.medium) }
                     Text(model.status)
@@ -156,6 +201,7 @@ struct PillView: View {
     private var prompt: String {
         if !model.hasAccount && model.guest == nil { return "Connect Claude in Settings to start" }
         if model.question != nil { return "Or say what to do instead" }
+        if model.access != nil { return "Claude is waiting for you" }
         if model.isWorking { return model.guest == nil ? "Change the plan any time" : "In use by a connected app" }
         if model.micOn { return model.micReady ? "Listening. Just talk" : "Starting the microphone…" }
         return "What should we do?"
@@ -203,22 +249,85 @@ struct PillView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
+    /// What was turned down, with the only way to have it asked again.
+    @ViewBuilder private var refusals: some View {
+        ForEach(model.refused.filter { $0.requester != .person || model.isWorking }.suffix(3), id: \.self) { r in
+            HStack(spacing: 10) {
+                Image(systemName: "hand.raised.slash").foregroundStyle(.secondary).accessibilityHidden(true)
+                Text("\(r.requester.name) can’t use \(r.bundleID == nil ? "this Mac" : r.appName)").font(.system(size: 13)).lineLimit(2)
+                Spacer(minLength: 0)
+                Button("Let It Ask Again") { model.letAskAgain(r) }.buttonStyle(CardButton())
+                    .help("It will be able to ask you again the next time it tries")
+            }
+            .padding(.leading, 60).padding(.trailing, 16).padding(.bottom, 12)
+        }
+    }
+
     private func questionView(_ q: AppModel.Question) -> some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text(q.text).font(.system(size: 14, weight: .medium)).fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 8) {
-                Button(q.yes) { model.clicked(true) }.buttonStyle(.glassProminent).tint(.violet)
-                Button(q.no) { model.clicked(false) }.buttonStyle(.glass)
-                if q.canAnswerInWords, model.micOn {
-                    Text("or say “go ahead” or “no”").font(.system(size: 12)).foregroundStyle(.secondary)
-                }
+        card("hand.raised.fill", q.text, q.canAnswerInWords ? "Claude won’t go on until you answer." : "You can stop it at any moment: press Esc twice.") {
+            Button(q.yes) { model.clicked(true) }.buttonStyle(CardButton(isMain: true))
+            Button(q.no) { model.clicked(false) }.buttonStyle(CardButton())
+            if q.canAnswerInWords, model.micOn {
+                Text("or say “go ahead” or “no”").font(.system(size: 12)).foregroundStyle(.secondary)
             }
         }
-        .padding(.leading, 60)
-        .padding(.trailing, 20)
-        .padding(.bottom, 16)
-        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    @ViewBuilder private func accessView(_ a: AppModel.Access) -> some View {
+        switch a.stage {
+        case .asking, .closed:
+            card("lock.open.fill", "Can Claude use \(a.app)?", "macOS is about to ask you. Claude is waiting for your answer.") {
+                Button("Don’t Allow") { model.refuseAccess() }.buttonStyle(CardButton())
+            }
+        case .shown:
+            card("lock.open.fill", "Can Claude use \(a.app)?", "Answer in the macOS window: “Allow Until Tomorrow” lets Claude go on, “Not Now” means no.") {
+                Button("Show the macOS Window") { model.showMacOSQuestion() }.buttonStyle(CardButton(isMain: true))
+                Button("Don’t Allow") { model.refuseAccess() }.buttonStyle(CardButton())
+            }
+        case .missing:
+            card("exclamationmark.lock.fill", "Claude isn’t allowed to use \(a.app) yet",
+                 "Claude Skydive couldn’t find the macOS question. In System Settings, Privacy & Security, "
+                     + "\(SafetyPolicy.controlPane), click ⓘ next to Claude Skydive. If \(a.app) isn’t listed, add it.") {
+                Button("Open System Settings") { model.openAccessibilitySettings() }.buttonStyle(CardButton(isMain: true))
+                Button("Ask Again") { model.askMacOSAgain() }.buttonStyle(CardButton())
+                Button("Don’t Allow") { model.refuseAccess() }.buttonStyle(CardButton())
+            }
+        }
+    }
+
+    /// Claude has stopped and needs the person, so this stands out from everything else in the panel.
+    private func card(_ icon: String, _ title: String, _ detail: String, @ViewBuilder buttons: () -> some View) -> some View {
+        HStack(alignment: .top, spacing: 14) {
+            Image(systemName: icon).font(.system(size: 20, weight: .semibold)).foregroundStyle(.white)
+                .frame(width: 44, height: 44).background(Color.coral, in: .circle).accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 5) {
+                Text(title).font(.system(size: 17, weight: .semibold)).fixedSize(horizontal: false, vertical: true)
+                Text(detail).font(.system(size: 13)).foregroundStyle(.primary.opacity(0.8)).fixedSize(horizontal: false, vertical: true)
+                HStack(spacing: 8) { buttons() }.padding(.top, 8)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(14)
+        .background(Color(nsColor: .windowBackgroundColor), in: .rect(cornerRadius: 20))
+        .overlay { RoundedRectangle(cornerRadius: 20).strokeBorder(Color.coral, lineWidth: 2) }
+        .padding(.horizontal, 10)
+        .padding(.bottom, 10)
         .accessibilityElement(children: .contain)
+    }
+}
+
+/// The system's glass buttons fade when their window is not the active one, which this panel usually isn't. These never look switched off.
+struct CardButton: ButtonStyle {
+    var isMain = false
+    func makeBody(configuration c: Configuration) -> some View {
+        c.label
+            .font(.system(size: 13, weight: .semibold))
+            .foregroundStyle(isMain ? AnyShapeStyle(.white) : AnyShapeStyle(.primary))
+            .padding(.horizontal, 14)
+            .frame(height: 30)
+            .background(isMain ? AnyShapeStyle(Color(red: 0.42, green: 0.30, blue: 0.88)) : AnyShapeStyle(.primary.opacity(0.14)), in: .capsule)
+            .contentShape(.capsule)
+            .opacity(c.isPressed ? 0.6 : 1)
     }
 }
 
