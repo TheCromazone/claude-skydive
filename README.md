@@ -117,9 +117,10 @@ Four of the tests show small windows for a moment. Leave the mouse and keyboard 
 `scripts/build-app.sh --playground` also builds a harmless practice window, and `scripts/e2e.py <folder>` drives the real app
 against it. Add `--by-hand` to check that a real mouse and a real Esc key stop it.
 
-Tried by hand with a signed-in account, just before the latest safety changes: a short Calculator sum, and finding and playing a
-song in Spotify. Tested only in simulation: use from Claude Code or Claude Desktop, and what happens when macOS stops reporting your
-input. Not tested yet: longer tasks, the browser sign-in with the real `ant` tool, live microphone use, and access to every app at once.
+Tried by hand with a signed-in account: a short Calculator sum, finding and playing a song in Spotify, pressing Stop partway through a
+task, and taking over with the mouse. Tested only in simulation: use from Claude Code or Claude Desktop, and what happens when macOS
+stops reporting your input. Not tested yet: longer tasks, the browser sign-in with the real `ant` tool, live microphone use, and access
+to every app at once.
 
 ## Licence
 
