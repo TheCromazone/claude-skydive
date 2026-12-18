@@ -6,13 +6,21 @@ A person has to press Allow once, then answer two questions (No to Delete, Yes t
 With --by-hand they also move the real mouse and press Esc twice on the real keyboard at the end.
 Usage: scripts/e2e.py <folder for pictures and logs> [--by-hand]
 """
-import base64, json, re, subprocess, sys, time
+import base64, ctypes, json, re, subprocess, sys, time
 from pathlib import Path
 
 root = Path(__file__).resolve().parent.parent
 out = Path(sys.argv[1]); out.mkdir(parents=True, exist_ok=True)
 log = out / "playground.log"
 passed, failed = [], []
+
+def display_width():
+    """How wide the main display is, in points. Pictures are a scaled copy of it, so this turns their pixels into points."""
+    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    cg.CGMainDisplayID.restype = ctypes.c_uint32
+    cg.CGDisplayPixelsWide.argtypes, cg.CGDisplayPixelsWide.restype = [ctypes.c_uint32], ctypes.c_size_t
+    return cg.CGDisplayPixelsWide(cg.CGMainDisplayID())
+wide = display_width()
 
 def check(name, ok, detail=""):
     (passed if ok else failed).append(name)
@@ -64,7 +72,7 @@ def read_controls():
     return text, err, took
 def cover(kind, x, y):
     """A small window of another program over a point of the picture. "through" lets clicks pass, "solid" and the invisible "glass" take them."""
-    k = 1512 / w
+    k = wide / w
     p = subprocess.Popen([str(root / ".build/release/SkydivePlayground"), "--cover", kind, str(x * k - 14), str(y * k - 14), "28", "28"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     p.stdout.readline(); time.sleep(.4)
     return p
@@ -110,7 +118,7 @@ try:
     check("types joined emoji, separate accents and other scripts exactly", tail(s).rstrip().endswith(f"field name={words}"))
 
     # Like Calculator, the keypad takes one character for each key press. No buttons are clicked for the sum itself.
-    keypad = [name[0], round(name[1] + (402 - 83) * w / 1512)]
+    keypad = [name[0], round(name[1] + (402 - 83) * w / wide)]
     s = size(); act({"action": "left_click", "coordinate": keypad}, {"action": "type", "text": "17*23="}); time.sleep(.2)
     keys = re.findall(r"keypad key=.*all=(.*)", tail(s))
     check("types into a keypad, one key at a time", "keypad focus" in tail(s) and keys[-1:] == ["17*23="], f"got {keys[-1] if keys else None}")
@@ -121,7 +129,7 @@ try:
     check("types long text with line breaks exactly", got.rstrip() == long.rstrip(), f"{len(long)} characters in {took:.2f}s")
 
     # The pad is to the right of the text area.
-    pad = [at["SecureTextField"][0] if "SecureTextField" in at else area[0] + round(360 * w / 1512), area[1]]
+    pad = [at["SecureTextField"][0] if "SecureTextField" in at else area[0] + round(360 * w / wide), area[1]]
     for action, want in [("right_click", "pad right"), ("middle_click", "pad middle"), ("double_click", "clicks=2"), ("triple_click", "clicks=3")]:
         s = size(); act({"action": action, "coordinate": pad}); time.sleep(.2); check(action, want in tail(s))
     s = size(); act({"action": "left_click", "coordinate": pad, "text": "shift"}); time.sleep(.2)
