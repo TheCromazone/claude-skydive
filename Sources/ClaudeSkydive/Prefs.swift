@@ -80,6 +80,9 @@ struct Prefs: Codable, Equatable {
     var allowsMCP = false
     var sharpPictures = false
     var finishedSetup = false
+    /// Show mode: Claude draws and explains, and never acts.
+    var showOnly = false
+    var instantCommands = true
 
     init() {}
     /// Missing or unknown values fall back to the default, so an update never loses the rest.
@@ -90,6 +93,7 @@ struct Prefs: Codable, Equatable {
         asksFirst = get(.asksFirst, true); extraBlockedApps = get(.extraBlockedApps, [:]); instructions = get(.instructions, "")
         speaksReplies = get(.speaksReplies, false); listensOnOpen = get(.listensOnOpen, false); shortcut = get(.shortcut, .controlOptionSpace)
         allowsMCP = get(.allowsMCP, false); sharpPictures = get(.sharpPictures, false); finishedSetup = get(.finishedSetup, false)
+        showOnly = get(.showOnly, false); instantCommands = get(.instantCommands, true)
     }
 
     private static let key = "prefs"
@@ -99,11 +103,11 @@ struct Prefs: Codable, Equatable {
     func save() { if let d = try? JSONEncoder().encode(self) { UserDefaults.standard.set(d, forKey: Self.key) } }
 
     var blockedApps: Set<String> { SafetyPolicy.defaultBlockedApps.union(extraBlockedApps.keys.map { $0.lowercased() }) }
-    var policy: SafetyPolicy { SafetyPolicy(blockedApps: blockedApps, asksBeforeRiskyActions: asksFirst) }
+    var policy: SafetyPolicy { SafetyPolicy(blockedApps: blockedApps, asksBeforeRiskyActions: asksFirst, showOnly: showOnly) }
     var flight: FlightConfig {
         var c = FlightConfig()
         c.model = model; c.effort = effort; c.fastMode = fastMode && model.hasFastMode
-        c.customInstructions = instructions; c.policy = policy
+        c.customInstructions = instructions; c.policy = policy; c.instantCommands = instantCommands
         return c
     }
     var engine: Engine.Options {

@@ -53,11 +53,17 @@ public struct SafetyPolicy: Sendable, Equatable {
     public var blockedApps: Set<String>
     /// Turning this off removes the questions, never the blocks.
     public var asksBeforeRiskyActions: Bool
+    /// Show mode: looking, drawing and asking only. Every step that would change something is refused, whoever sends it.
+    public var showOnly: Bool
 
-    public init(blockedApps: Set<String> = SafetyPolicy.defaultBlockedApps, asksBeforeRiskyActions: Bool = true) {
+    public init(blockedApps: Set<String> = SafetyPolicy.defaultBlockedApps, asksBeforeRiskyActions: Bool = true, showOnly: Bool = false) {
         self.blockedApps = Set(blockedApps.map { $0.lowercased() })
         self.asksBeforeRiskyActions = asksBeforeRiskyActions
+        self.showOnly = showOnly
     }
+
+    public static let showOnlyText = "Show mode is on, so Claude Skydive only looks, draws and explains, and this step was not done. "
+        + "Show the person where to click or what to press instead. They can turn Show mode off in Settings, Control."
 
     static let ownBundleID = "dev.claudeskydive.app"
     static let ownWindow = "A Claude Skydive window covers that point but is hidden in the picture. Ask the person to move the panel or window clear."
@@ -115,6 +121,7 @@ public struct SafetyPolicy: Sendable, Equatable {
 
     public func review(_ action: ComputerAction, target: TargetInfo) -> Review {
         if action.isPassive { return .allow }
+        if showOnly { return .block(Self.showOnlyText) }
         if let reason = target.panelRefusal { return .block(reason) }
         if isBlocked(bundleID: target.bundleID) {
             let name = target.appName.isEmpty ? "That app" : target.appName

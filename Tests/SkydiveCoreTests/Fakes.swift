@@ -105,7 +105,11 @@ final class FakeMac: Cockpit, @unchecked Sendable {
     }
     func releaseEverything() async { note("release") }
     func draw(_ drawing: Drawing, on snapshot: Snapshot) async { note("draw:\(drawing.shapes.count)") }
-    func open(_ what: String) async throws -> String { act("open:\(what)"); return "\(what) is in front." }
+    func open(_ what: String) async throws -> String {
+        if "open:\(what)" == failOn { throw ActionError.failed("There is no app called “\(what)” on this Mac.") }
+        act("open:\(what)")
+        return "\(what) is in front."
+    }
     func outline(on snapshot: Snapshot) async -> String { note("outline"); return "Button [1, 2] \"OK\"" }
     var onSwitch: (@Sendable () async throws -> Void)?
     func switchDisplay(to index: Int) async throws { note("display:\(index)"); try await onSwitch?() }

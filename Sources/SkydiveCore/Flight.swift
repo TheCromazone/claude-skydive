@@ -31,6 +31,9 @@ public actor Flight {
     private var recap: [String] = []
     private var pendingText: [String] = []
     private var pendingTypingNotice: String?
+    /// What the app ran by itself since Claude's last reply, for Claude to read with the next picture.
+    private var aside: [String] = []
+    private var lastInstant: (command: InstantCommand, at: ContinuousClock.Instant)?
     private var loop: Task<Void, Never>?
     private var reader: Task<MessageAssembler, any Error>?
     private var runner: BatchRunner?
@@ -54,27 +57,44 @@ public actor Flight {
     public func update(_ new: FlightConfig) {
         guard new != config else { return }
         let sameConversation = new.model == config.model && new.customInstructions == config.customInstructions
+            && new.policy.showOnly == config.policy.showOnly
         config = new
         if !sameConversation, loop == nil { startFresh() }
         else if !sameConversation { pictures = .max }  // after the current request
     }
 
-    public func reset() async { await stop(); history = []; pictures = 0; recap = []; pendingTypingNotice = nil; total = TokenUsage() }
+    public func reset() async {
+        await stop()
+        history = []; pictures = 0; recap = []; aside = []; lastInstant = nil; pendingTypingNotice = nil; total = TokenUsage()
+    }
 
     private func startFresh() { history = []; pictures = 0 }
 
     public func submit(_ text: String) async {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        pendingText.append(text)
         emit(.started(text))
         if loop != nil {
+            pendingText.append(text)
             await runner?.halt(Self.steered)
             reader?.cancel()
             return
         }
         stopping = false
+        // Only a request that starts from rest can be instant. One that arrives mid-task steers Claude instead.
+        if let command = instant(text) {
+            loop = Task { await self.fly(first: command, said: text) }
+            return
+        }
+        pendingText.append(text)
         loop = Task { await self.fly() }
+    }
+
+    /// The request as something the app can do by itself, if it is one. See `InstantCommand`.
+    private func instant(_ text: String) -> InstantCommand? {
+        guard config.instantCommands else { return nil }
+        let recent = lastInstant.flatMap { ContinuousClock.now - $0.at < InstantCommand.memory ? $0.command : nil }
+        return InstantCommand.parse(text, last: recent)
     }
 
     public func stop() async {
@@ -90,19 +110,88 @@ public actor Flight {
     /// For tests and callers that need to know when the current request ends.
     public func waitUntilIdle() async { await loop?.value }
 
-    private func fly() async {
+    private func fly(first command: InstantCommand? = nil, said: String = "") async {
         var ending: FlightEvent = .stopped
-        repeat {
-            do { ending = try await request() }
-            catch is CancellationError { ending = .stopped }
-            catch let e as ModelError { ending = .failed(e.friendly) }
-            catch let e as ActionError { ending = .failed(e.message) }
-            catch { ending = .failed(error.localizedDescription) }
-            if case .failed = ending { pendingText = [] }
-        } while !stopping && !pendingText.isEmpty
+        var needsClaude = true
+        if let command {
+            if let done = await run(command, said: said) {
+                ending = done
+                if case .failed = ending { pendingText = [] }
+                needsClaude = !stopping && !pendingText.isEmpty  // they sent more while it ran
+            } else {
+                pendingText.insert(said, at: 0)  // not one after all
+            }
+        }
+        if needsClaude {
+            repeat {
+                do { ending = try await request() }
+                catch is CancellationError { ending = .stopped }
+                catch let e as ModelError { ending = .failed(e.friendly) }
+                catch let e as ActionError { ending = .failed(e.message) }
+                catch { ending = .failed(error.localizedDescription) }
+                if case .failed = ending { pendingText = [] }
+            } while !stopping && !pendingText.isEmpty
+        }
         await cockpit.releaseEverything()
         loop = nil; reader = nil; runner = nil
         emit(ending)
+    }
+
+    /// Runs a request the app understood by itself: no model, and the same checks as any step of Claude's.
+    /// Returns nil if it turns out not to be one after all, so that Claude gets it.
+    private func run(_ command: InstantCommand, said: String) async -> FlightEvent? {
+        emit(.status("Looking"))
+        await cockpit.waitForHandsOff()
+        let snapshot: Snapshot
+        do {
+            if stopping { throw CancellationError() }
+            snapshot = try await cockpit.snapshot(settled: false)
+        } catch is CancellationError { return .stopped
+        } catch { return .failed((error as? ActionError)?.message ?? error.localizedDescription) }
+
+        let emit = self.emit, began = ContinuousClock.now
+        let runner = BatchRunner(cockpit: cockpit, policy: config.policy, snapshot: snapshot, refusals: refusals) { emit(.status($0)) }
+        self.runner = runner
+        // A stop or a new message may have come while the picture was taken.
+        if stopping { await runner.halt("Stopped by the person.") } else if !pendingText.isEmpty { await runner.halt(Self.steered) }
+        var point: Point?
+        if case .scroll(let d, let n) = command.step {
+            // Under the pointer, as a wheel would. If that is our own panel, the middle of the screen instead.
+            let under = await cockpit.target(of: .scroll(d, amount: n, at: nil, modifiers: []), on: snapshot)
+            if under.bundleID.lowercased() == SafetyPolicy.ownBundleID {
+                point = Point(snapshot.mapper.image.width / 2, snapshot.mapper.image.height / 2)
+            }
+        }
+        let (items, feed) = AsyncStream<BatchItem>.makeStream()
+        feed.yield(.call(command.call(aimedAt: point)))
+        feed.finish()
+        let outcome = await runner.run(items).first
+        if stopping { return .stopped }
+        guard let outcome else { return .failed("Nothing happened.") }
+        let words = command.done.isEmpty ? outcome.text : command.done
+        if !pendingText.isEmpty {
+            // They said more while it ran, so Claude takes it from here, and is told if this was done.
+            if !outcome.isError { noteInstant(command, said: said, did: words) }
+            return .stopped
+        }
+        guard !outcome.isError else {
+            if outcome.personTookOver { return .finished("You’re using the mouse or keyboard, so I left it.") }
+            if outcome.declined { return .finished("OK, I left it.") }
+            // No such app, address or file: what they meant is for Claude to work out.
+            if case .open = command.step, pendingText.isEmpty, !outcome.refused { return nil }
+            return .failed(outcome.text)
+        }
+        if let first = await runner.firstActionAt { emit(.firstAction((first - began).seconds)) }
+        noteInstant(command, said: said, did: words)
+        return .finished(words)
+    }
+
+    /// Claude was not there, so it is told with the next picture, and "again" has something to repeat.
+    private func noteInstant(_ command: InstantCommand, said: String, did words: String) {
+        lastInstant = (command, .now)
+        recap.append("person: " + said.prefix(200))
+        remember(words)
+        aside.append("“\(said.prefix(200))”: \(words)")
     }
 
     private func request() async throws -> FlightEvent {
@@ -240,7 +329,10 @@ public actor Flight {
         var text = snapshot.caption
         if history.isEmpty, !recap.isEmpty {
             text += "\nEarlier in this session: " + recap.suffix(8).joined(separator: " | ")
+        } else if !aside.isEmpty {
+            text += "\nSince your last reply the app ran these simple requests for the person, without you: " + aside.suffix(8).joined(separator: " | ")
         }
+        aside = []
         content.append(["type": "text", "text": .string(text)])
         content += takePendingText(withPicture: true)
         pictures += 1

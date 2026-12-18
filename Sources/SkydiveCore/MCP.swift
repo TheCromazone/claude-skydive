@@ -72,7 +72,7 @@ public actor MCPSession {
             return Self.result(id, [
                 "protocolVersion": .string(Self.versions.contains(asked) ? asked : Self.versions[0]),
                 "capabilities": ["tools": [:]],
-                "serverInfo": ["name": "claude-skydive", "title": "Claude Skydive", "version": "1.0.0"],
+                "serverInfo": ["name": "claude-skydive", "title": "Claude Skydive", "version": "1.1.0"],
                 "instructions": .string(Self.instructions),
             ])
         case "ping": return Self.result(id, [:])

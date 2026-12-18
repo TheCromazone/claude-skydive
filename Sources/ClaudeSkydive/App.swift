@@ -91,6 +91,8 @@ import SwiftUI
         add("Open Claude Skydive  \(model.prefs.shortcut.name)", #selector(openPanel))
         if model.isWorking { add("Stop", #selector(stop)) }
         add("New Conversation", #selector(fresh))
+        add("Show Mode", #selector(toggleShowMode))
+        menu.items.last?.state = model.prefs.showOnly ? .on : .off
         menu.addItem(.separator())
         add("Settings…", #selector(showSettings), ",")
         add("Set Up…", #selector(showSetup))
@@ -101,6 +103,7 @@ import SwiftUI
     @objc func openPanel() { model.openAndFocus() }
     @objc private func stop() { model.stop() }
     @objc private func fresh() { model.newConversation(); openPanel() }
+    @objc private func toggleShowMode() { model.prefs.showOnly.toggle() }
 
     private func window(_ title: String, _ view: some View) -> NSWindow {
         let w = NSWindow(contentViewController: NSHostingController(rootView: view))
