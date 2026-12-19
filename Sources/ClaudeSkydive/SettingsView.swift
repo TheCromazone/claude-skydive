@@ -217,7 +217,22 @@ struct SettingsView: View {
                     Text("Speech is turned into text on this Mac. Only the text is sent to Claude.")
                 }
                 Toggle("Read replies aloud", isOn: $model.prefs.speaksReplies)
-            } footer: { Text("Keep talking while Claude works to change the plan. Say “stop” to stop.") }
+            } header: { Text("Dictation") } footer: { Text("The microphone button. Each sentence you say is sent as a request. Say “stop” to stop.") }
+            Section {
+                Picker("Claude’s voice", selection: $model.prefs.voiceID) {
+                    Text("Best available").tag(String?.none)
+                    ForEach(AppleVoice.choices()) { v in
+                        Text(v.name + (v.quality == 3 ? " · Premium" : v.quality == 2 ? " · Enhanced" : "")).tag(String?.some(v.id))
+                    }
+                }
+                Picker("Speaking speed", selection: $model.prefs.voicePace) { ForEach(VoicePace.allCases) { Text($0.name).tag($0) } }
+                LabeledContent("") { Button("Hear It") { model.tryVoice() } }
+                Toggle("Start voice mode when I open it", isOn: $model.prefs.talksOnOpen)
+            } header: { Text("Voice mode") } footer: {
+                Text("The waveform button, or ⌘T. Claude listens and talks at the same time: talk over it to change the plan, and say “stop”, “hold on”, “be quiet” or “goodbye”. "
+                    + "Your voice is turned into text on this Mac, and Claude’s voice is made on this Mac. Only the text is sent to Claude. "
+                    + "For a more natural voice, search for “System Voice” in System Settings, choose Manage Voices, and download an Enhanced or Premium one.")
+            }
         }
         .formStyle(.grouped)
     }

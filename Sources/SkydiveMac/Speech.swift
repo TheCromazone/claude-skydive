@@ -191,10 +191,12 @@ public final class Ears: @unchecked Sendable {
 
     public override init() { super.init(); synth.delegate = self }
 
-    public func say(_ text: String) {
+    /// With no voice given, it sounds the way the person set up their Mac to speak.
+    public func say(_ text: String, voice: String? = nil, pace: Float? = nil) {
         synth.stopSpeaking(at: .immediate)
         let u = AVSpeechUtterance(string: text)
-        u.prefersAssistiveTechnologySettings = true
+        if voice != nil || pace != nil { (u.voice, u.rate) = (AppleVoice.voice(voice), pace ?? AVSpeechUtteranceDefaultSpeechRate) }
+        else { u.prefersAssistiveTechnologySettings = true }
         onSpeaking?(true)
         synth.speak(u)
     }

@@ -8,6 +8,7 @@ import SwiftUI
 ///   --icon <folder>        write the icon files
 ///   --pictures <folder>    photograph the app's own windows in each state
 ///   --hear <audio file>    run a recording through speech recognition and print what was heard
+///   --converse <folder>    rehearse voice mode against its checklist, with a stand-in room, Mac and Claude
 enum QA {
     @MainActor static func run(_ args: [String]) -> Bool {
         guard args.count == 3 else { return false }
@@ -20,6 +21,7 @@ enum QA {
             }
             return true
         case "--pictures": start { await pictures(out) }; return true
+        case "--converse": start { await Rehearse.run(out) }; return true
         case "--hear":
             start {
                 let began = ContinuousClock.now
@@ -49,7 +51,10 @@ enum QA {
 
     @MainActor private static func pictures(_ folder: URL) async {
         let m = AppModel(live: false, prefs: Prefs())
+        // SKYDIVE_ONLY=voice,settings-2 takes only the pictures whose names contain one of these.
+        let only = ProcessInfo.processInfo.environment["SKYDIVE_ONLY"]?.split(separator: ",").map(String.init)
         func shoot(_ name: String, _ w: NSWindow) async {
+            if let only, !only.contains(where: name.contains) { return }
             w.orderFrontRegardless()
             try? await Task.sleep(for: .milliseconds(1400))
             // An app may photograph its own windows without Screen Recording permission.
@@ -79,6 +84,15 @@ enum QA {
             let code = Requester(id: "1", name: "Claude Code")
             m.pose(phase: .done, reply: "Stopped.", refused: [Refusal(requester: code, app: TargetInfo(appName: "Spotify", bundleID: "com.spotify.client")), Refusal(requester: code)]); await shoot("panel-refused" + tail, panel)
             m.pose(phase: .idle, mic: true, hearing: "Find the cheapest flight to Denver on"); await shoot("panel-listening" + tail, panel)
+            m.pose(phase: .idle, talk: .starting); await shoot("panel-voice-starting" + tail, panel)
+            m.pose(phase: .idle, talk: .on); await shoot("panel-voice-listening" + tail, panel)
+            m.pose(phase: .idle, hearing: "Instead of the browser, use", talk: .on); await shoot("panel-voice-hearing" + tail, panel)
+            m.pose(phase: .idle, talk: .on, missed: true); await shoot("panel-voice-missed" + tail, panel)
+            m.pose(phase: .working, status: "Looking", request: "x", talk: .on); await shoot("panel-voice-thinking" + tail, panel)
+            m.pose(phase: .working, status: "Clicking", request: "x", reply: "The browser is open. Looking for the page now.", talk: .on, speaking: true); await shoot("panel-voice-speaking" + tail, panel)
+            m.pose(phase: .done, reply: "Tuesday is free.", talk: .on, speaking: true, talkOver: false); await shoot("panel-voice-turns" + tail, panel)
+            m.pose(phase: .working, status: "Waiting for you", request: "x", question: .init(text: "Click “Send” in Mail?"), talk: .on); await shoot("panel-voice-question" + tail, panel)
+            m.pose(phase: .done, reply: "It’s in Notes now.", talk: .on, muted: true); await shoot("panel-voice-muted" + tail, panel)
             m.pose(phase: .problem, reply: "You’ve hit your Claude API rate limit. Try again in a moment."); await shoot("panel-problem" + tail, panel)
             m.pose(phase: .done, reply: String(repeating: "A long answer that goes on for a while to check that it scrolls. ", count: 14)); await shoot("panel-long" + tail, panel)
         }

@@ -122,11 +122,17 @@ public struct TokenUsage: Sendable, Equatable {
 public struct MessageAssembler: Sendable {
     public enum Output: Sendable, Equatable {
         case text(String)
+        /// A short note between steps, saying what Claude found and does next.
+        case note(String)
+        /// Words ended here, and what follows is something else.
+        case pause
         case typing(id: String, String)
         case call(ToolCall)
     }
 
     private struct Open: Sendable { var block: JSONValue; var json = ""; var field: StreamingStringField? }
+    /// What the API puts in place of a note it could not finish.
+    static let cutShort = "This part of the response was interrupted before it finished."
     private var open: [Int: Open] = [:]
     private var done: [(Int, JSONValue)] = []
     public private(set) var stopReason: String?
@@ -161,14 +167,21 @@ public struct MessageAssembler: Sendable {
                     return [.typing(id: id, typed)]
                 }
             case "thinking_delta":
-                open[i]!.block["thinking"] = .string((open[i]!.block["thinking"]?.string ?? "") + (delta["thinking"]?.string ?? ""))
+                let t = delta["thinking"]?.string ?? ""
+                open[i]!.block["thinking"] = .string((open[i]!.block["thinking"]?.string ?? "") + t)
+                // Reasoning always arrives empty, so anything readable here was written for the person.
+                return t.isEmpty || t == Self.cutShort ? [] : [.note(t)]
             case "signature_delta":
                 open[i]!.block["signature"] = .string((open[i]!.block["signature"]?.string ?? "") + (delta["signature"]?.string ?? ""))
             default: break
             }
         case "content_block_stop":
             guard let i = event["index"]?.integer, var o = open.removeValue(forKey: i) else { return [] }
-            guard o.block["type"]?.string == "tool_use" else { done.append((i, o.block)); return [] }
+            guard o.block["type"]?.string == "tool_use" else {
+                done.append((i, o.block))
+                let words = o.block["text"]?.string ?? o.block["thinking"]?.string ?? ""
+                return words.isEmpty || words == Self.cutShort ? [] : [.pause]
+            }
             let input: JSONValue?
             if o.json.isEmpty { input = o.block["input"] ?? .object([:]) }
             else {

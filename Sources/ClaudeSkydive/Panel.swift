@@ -128,6 +128,7 @@ final class PillPanel: NSPanel {
         guard e.modifierFlags.intersection(.deviceIndependentFlagsMask).subtracting(.capsLock) == .command else { return super.performKeyEquivalent(with: e) }
         switch e.charactersIgnoringModifiers {
         case "d": model.toggleMic(); return true
+        case "t": model.toggleTalk(); return true
         case ".": model.stop(); return true
         case "n": model.newConversation(); return true
         // There is no Edit menu in a menu bar app, so the usual shortcuts need passing on.
@@ -153,7 +154,8 @@ struct PillView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 12) {
-                Orb(working: model.isWorking, level: model.micOn ? CGFloat(min(model.level * 9, 1)) : 0)
+                Orb(working: model.isWorking, level: model.micOn || model.talk == .on ? CGFloat(min(model.level * 9, 1)) : 0,
+                    voice: CGFloat(min(model.claudeLevel * 7, 1)), waiting: model.talk == .starting || model.talkMuted)
                 field
                 buttons
             }
@@ -200,8 +202,17 @@ struct PillView: View {
 
     private var prompt: String {
         if !model.hasAccount && model.guest == nil { return "Connect Claude in Settings to start" }
+        if model.talk == .on, model.missedWords { return "Didn’t catch that. Say it again" }
         if model.question != nil { return "Or say what to do instead" }
         if model.access != nil { return "Claude is waiting for you" }
+        switch model.talk {
+        case .starting: return "Starting voice mode…"
+        case .on where model.talkMuted: return "Muted. Claude can’t hear you"
+        case .on where !model.hearing.isEmpty: return "Hearing you…"
+        case .on where model.claudeTalking: return model.canTalkOver ? "Talk over Claude any time" : "Claude can’t hear you while it talks. Esc twice stops it"
+        case .on: return model.isWorking ? "Say it to change the plan" : "Listening. Just talk"
+        case .off: break
+        }
         if model.isWorking { return model.guest == nil ? "Change the plan any time" : "In use by a connected app" }
         if model.micOn { return model.micReady ? "Listening. Just talk" : "Starting the microphone…" }
         return "What should we do?"
@@ -209,19 +220,35 @@ struct PillView: View {
 
     private var buttons: some View {
         HStack(spacing: 6) {
-            Button { model.toggleMic() } label: { Image(systemName: model.micOn ? "mic.fill" : "mic") }
-                .buttonStyle(RoundButton(tint: model.micOn ? .coral : nil))
-                .help(model.micOn ? "Stop listening (⌘D)" : "Talk to Claude (⌘D)")
-                .accessibilityLabel(model.micOn ? "Stop listening" : "Talk to Claude")
+            if model.isTalking {
+                Button { model.toggleTalkMute() } label: { Image(systemName: model.talkMuted ? "mic.slash.fill" : "mic.fill") }
+                    .buttonStyle(RoundButton(tint: model.talkMuted ? nil : .coral))
+                    .help(model.talkMuted ? "Unmute" : "Mute your microphone")
+                    .accessibilityLabel(model.talkMuted ? "Unmute" : "Mute")
+                Button { model.endTalk() } label: { Image(systemName: "xmark") }
+                    .buttonStyle(RoundButton())
+                    .help("End voice mode (⌘T)")
+                    .accessibilityLabel("End voice mode")
+            } else {
+                Button { model.toggleMic() } label: { Image(systemName: model.micOn ? "mic.fill" : "mic") }
+                    .buttonStyle(RoundButton(tint: model.micOn ? .coral : nil))
+                    .help(model.micOn ? "Stop dictating (⌘D)" : "Dictate a request (⌘D)")
+                    .accessibilityLabel(model.micOn ? "Stop dictating" : "Dictate")
+                if model.draft.isEmpty {
+                    Button { model.toggleTalk() } label: { Image(systemName: "waveform") }
+                        .buttonStyle(RoundButton(tint: model.isWorking ? nil : .violet))
+                        .help("Voice mode: talk with Claude while it works (⌘T)")
+                        .accessibilityLabel("Start voice mode")
+                }
+            }
             if model.isWorking {
                 Button { model.stop() } label: { Image(systemName: "stop.fill") }
                     .buttonStyle(RoundButton(tint: .red))
                     .help("Stop (Esc twice)")
                     .accessibilityLabel("Stop")
-            } else {
+            } else if !model.draft.isEmpty {
                 Button { let t = model.draft; model.draft = ""; model.send(t) } label: { Image(systemName: "arrow.up") }
-                    .buttonStyle(RoundButton(tint: model.draft.isEmpty ? nil : .violet))
-                    .disabled(model.draft.isEmpty)
+                    .buttonStyle(RoundButton(tint: .violet))
                     .accessibilityLabel("Send")
             }
         }
@@ -267,7 +294,7 @@ struct PillView: View {
         card("hand.raised.fill", q.text, q.canAnswerInWords ? "Claude won’t go on until you answer." : "You can stop it at any moment: press Esc twice.") {
             Button(q.yes) { model.clicked(true) }.buttonStyle(CardButton(isMain: true))
             Button(q.no) { model.clicked(false) }.buttonStyle(CardButton())
-            if q.canAnswerInWords, model.micOn {
+            if q.canAnswerInWords, model.micOn || model.talk == .on {
                 Text("or say “go ahead” or “no”").font(.system(size: 12)).foregroundStyle(.secondary)
             }
         }
@@ -344,10 +371,13 @@ struct RoundButton: ButtonStyle {
     }
 }
 
-/// The app's mark, with rings that spread while Claude works and swell with the person's voice.
+/// The app's mark, with rings that spread while Claude works. It swells coral with the person's voice and violet with Claude's.
 struct Orb: View {
     var working: Bool
     var level: CGFloat
+    var voice: CGFloat = 0
+    /// Not listening: starting up, or muted.
+    var waiting = false
     @Environment(\.accessibilityReduceMotion) private var still
 
     var body: some View {
@@ -360,8 +390,9 @@ struct Orb: View {
                         Circle().stroke(Color.coral.opacity(0.75 * (1 - p)), lineWidth: 2).scaleEffect(0.85 + p * 0.5)
                     }
                 }
+                Circle().fill(Color.violet.opacity(0.45)).scaleEffect(1 + voice * 0.45)
                 Circle().fill(Color.coral.opacity(0.35)).scaleEffect(1 + level * 0.35)
-                Image(nsImage: Self.mark).resizable().clipShape(Circle())
+                Image(nsImage: Self.mark).resizable().clipShape(Circle()).saturation(waiting ? 0 : 1).opacity(waiting ? 0.6 : 1)
             }
         }
         .frame(width: 36, height: 36)

@@ -27,6 +27,8 @@ public enum ClaudeModel: String, Sendable, CaseIterable, Identifiable, Codable {
     public var hasFastMode: Bool { self == .opus || self == .fable }
     /// Haiku has no server-side fallback when a safety check declines a request.
     var hasFallback: Bool { self != .haiku }
+    /// Writes short notes between steps, which arrive empty unless asked for.
+    var writesNotes: Bool { self != .haiku }
 }
 
 public enum Effort: String, Sendable, CaseIterable, Identifiable, Codable {
@@ -85,6 +87,19 @@ public enum Prompt {
     Talking
     - Keep it short and plain; your words appear in a small panel and may be read aloud. One sentence is usually enough. No Markdown.
     - End with a sentence that says what happened, or a single question if you need something.
+
+    Voice conversations
+    - When a message says the person speaks out loud, you are in a live conversation. Everything you write outside tool calls is spoken to them at once, while your actions run, and they answer by voice.
+    - Start each reply with a few spoken words, before the first action: what you are about to do, or the answer. "Sure, opening Spotify." Silence feels like a broken line.
+    - While you work, say one short sentence when you reach a new stage, find something worth knowing, or something goes differently than planned. Leave out single clicks and keys. Do not say something is done before you have seen it in a picture.
+    - When they change the plan, agree in a few words and do it the new way: "Okay, Reminders instead."
+    - When they ask something while you work, answer first, then carry on with the work in the same reply, without waiting to be told.
+    - When they just want to talk, talk. Not everything needs an action.
+    - Say what else could be done when it would really help, as one short offer.
+    - Write for the ear: short, everyday sentences with contractions. No lists, symbols, file paths or web addresses.
+    - What they said was turned into text by speech recognition. If a word makes no sense, go by what sounds alike and fits the screen. Ask only if a wrong guess would matter.
+    - If they cut in, the message says what they had heard until then. Do not start that sentence again; go on from what they say now.
+    - If what was heard was clearly not meant for you, such as someone else in the room, do not mention it: carry on with the work, or if there is none, reply with a single "." which is not spoken.
     """
 
     static func system(custom: String) -> String {
@@ -147,6 +162,10 @@ public struct ModelRequest: Sendable {
         if config.model.hasFallback {
             body["fallbacks"] = "default"
             betas.append("server-side-fallback-2026-07-01")
+        }
+        if config.model.writesNotes {
+            body["thinking"] = ["type": "adaptive", "display": "updates"]
+            betas.append("thinking-display-updates-2026-08-18")
         }
         if config.fastMode, config.model.hasFastMode { body["speed"] = "fast" }
         return ModelRequest(body: body, betas: betas)

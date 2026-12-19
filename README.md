@@ -17,6 +17,7 @@ foreground comes from that feature. All code and artwork here are original.
 - **Takes corrections.** Type or talk while it works, and it changes course.
 - **Points things out.** It can draw arrows, circles and labels on your screen to explain something.
 - **Listens, if you want.** Speech becomes text on your Mac. Only the text is sent.
+- **Talks with you.** In voice mode you talk and Claude answers aloud while it works. Talk over it to change the plan.
 
 ## What you need
 
@@ -75,9 +76,39 @@ The app can't sign in to claude.ai with your plan directly, because Anthropic do
 |---|---|
 | Open the panel | ⌃⌥ Space (you can change it) |
 | Stop | Esc twice, the Stop button, or say "stop" |
+| Voice mode | ⌘T in the panel, or the waveform button |
 | Take over | Move the mouse or type. Claude skips its remaining steps and looks again |
 
 Only one thing drives the Mac at a time. Your own request ends whatever Claude Code or Claude Desktop was doing there.
+
+## Voice mode
+
+Press ⌘T in the panel and just talk. Claude answers aloud, says what it is doing between steps, and keeps listening while it
+talks and works.
+
+| Say | What happens |
+|---|---|
+| Anything, while it talks or works | It lowers its voice at your first sound and falls silent once it hears words. It starts no new step while you talk, then follows what you said: "no, use Notes instead of the browser" |
+| "Mm-hmm", "okay" while it talks or works | It carries on |
+| "Stop" | It stops working and talking |
+| "Hold on" | It stops and waits for you |
+| "Be quiet" | It stops talking and keeps working |
+| "Goodbye" | Voice mode ends. So does ⌘T, the ✕ button, or ten quiet minutes |
+
+- **A spoken yes has to be clear.** Claude reads its question aloud. "Go ahead", "do it" or "send it" counts as yes; a bare
+  "yes" doesn't, and neither does anything while a video or music is playing on the Mac, or anything that could be Claude's
+  own voice coming back through the microphone. The buttons always work.
+- **It waits for you to finish.** A sentence that trails off on "and…" gets two seconds; a finished one gets half a second.
+- **It doesn't act on a mumble.** One to three words that the Mac's speech recogniser isn't sure of are never taken as a
+  request, because a hum or a cough reads the same way. The panel says "Didn't catch that" and you say it again. "Stop",
+  "hold on" and "be quiet" always count.
+- **You can still type**, and Claude answers a typed message aloud.
+- **Use headphones if it keeps interrupting itself.** With the Mac's own speakers it relies on macOS echo cancelling. Where
+  that isn't available, the panel says so and Claude listens only when it isn't talking.
+
+How this differs from ChatGPT's and Claude's own voice modes: Claude's API takes text and pictures, not sound. So this app
+turns your speech into text on your Mac, and makes Claude's voice on your Mac with the system voice chosen in Settings, Voice.
+Claude never hears your tone of voice, and an Enhanced or Premium system voice sounds far better than the basic one.
 
 ## Safety
 
@@ -100,6 +131,9 @@ While it works, pictures of your screen and your words go to Claude: straight to
 connected. Blocked apps are left out of the pictures. Nothing goes to the author of this project, and there is no tracking.
 The app's log on your Mac notes events such as "Esc twice", never what is on screen, typed or said.
 
+Sound never leaves your Mac. In voice mode and dictation the microphone is turned into text on the Mac, and only that text is
+sent. Nothing you say is recorded or saved, and the microphone is off whenever voice mode and dictation are.
+
 ## How it compares with ChatGPT's Skydive
 
 It aims for the same feel, but it isn't as fast. ChatGPT's Skydive streams live video and sound to its model. Claude works
@@ -117,10 +151,26 @@ Four of the tests show small windows for a moment. Leave the mouse and keyboard 
 `scripts/build-app.sh --playground` also builds a harmless practice window, and `scripts/e2e.py <folder>` drives the real app
 against it. Add `--by-hand` to check that a real mouse and a real Esc key stop it.
 
+`ClaudeSkydive --converse <folder>` rehearses voice mode: recorded voices talk to the app through a simulated microphone and
+loudspeaker, with the real speech recogniser and voice, a scripted Claude and a pretend Mac. It checks 27 things, such as how
+soon a turn ends, being talked over, nods, its own echo, "stop", and spoken approvals, and writes the results and a sound
+recording of every scene to the folder.
+
+In real use, voice mode writes one line to the system log each time Claude starts to answer: how long you waited for its first
+sound, in seconds, and nothing of what was said. To read the last ten minutes:
+
+```bash
+/usr/bin/log show --last 10m --predicate 'subsystem == "dev.claudeskydive.app" AND eventMessage CONTAINS "first sound"'
+```
+
 Tried by hand with a signed-in account: a short Calculator sum, finding and playing a song in Spotify, pressing Stop partway through a
-task, and taking over with the mouse. Tested only in simulation: use from Claude Code or Claude Desktop, and what happens when macOS
-stops reporting your input. Not tested yet: longer tasks, the browser sign-in with the real `ant` tool, live microphone use, and access
-to every app at once.
+task, and taking over with the mouse. Tested only in simulation: use from Claude Code or Claude Desktop, what happens when macOS
+stops reporting your input. Not tested yet: longer tasks, the browser sign-in with the real `ant` tool, and access to every app at once.
+
+Voice mode was rehearsed as above and then used once for about ten minutes with a real microphone and a signed-in account. In
+those 21 answers Claude's first sound came 3.2 seconds after the last word at the median, and between 1.6 and 8.6. That is
+slower than the 2 seconds it aims for. Not checked one by one in real use: other microphones and loudspeakers, changing them
+during a conversation, and every phrase in the table above.
 
 ## Licence
 

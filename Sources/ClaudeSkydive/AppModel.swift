@@ -26,6 +26,18 @@ import SkydiveMac
     private(set) var level: Float = 0
     private(set) var micOn = false
     private(set) var micReady = false
+    /// A spoken conversation: Claude listens and talks at the same time.
+    enum Talk: Equatable { case off, starting, on }
+    private(set) var talk = Talk.off
+    private(set) var talkMuted = false
+    private(set) var claudeTalking = false
+    private(set) var claudeLevel: Float = 0
+    /// False with devices that give no echo cancelling: Claude then hears nothing while it talks.
+    private(set) var canTalkOver = true
+    /// A few words were too unclear to act on. Shown for a moment, so the person says them again.
+    private(set) var missedWords = false
+    private var forgetMissed: Task<Void, Never>?
+    var isTalking: Bool { talk != .off }
     private(set) var question: Question?
     private(set) var access: Access?
     /// What the person said no to. It is not asked again until they choose to.
@@ -50,6 +62,26 @@ import SkydiveMac
     @ObservationIgnored private var flight: Flight!
     @ObservationIgnored private var ears: Ears!
     @ObservationIgnored private let voice = Voice()
+    @ObservationIgnored private let speaker = AppleVoice()
+    @ObservationIgnored private var line: VoiceLine?
+    @ObservationIgnored private var lineNumber = 0
+    @ObservationIgnored private var chunker = SpeechChunker()
+    /// "Be quiet" was said: nothing is spoken until they say something else.
+    @ObservationIgnored private var hushed = false
+    /// They said something that Claude has not started on yet, so what still arrives belongs to the old reply.
+    @ObservationIgnored private var awaitingStart = false
+    @ObservationIgnored private var pendingBreak = false
+    @ObservationIgnored private var holding = false
+    @ObservationIgnored private var closing = false
+    @ObservationIgnored private var lastTalk = ContinuousClock.now
+    @ObservationIgnored private var idle: Task<Void, Never>?
+    /// What goes to Claude's engine, in order.
+    @ObservationIgnored private var chain: Task<Void, Never>?
+    /// A stand-in Mac and room, to rehearse a conversation without touching the real ones.
+    struct Stage { var mac: any Cockpit; var sound: any SoundDevice }
+    @ObservationIgnored private let stage: Stage?
+    /// Everything that happens, for a rehearsal's log.
+    @ObservationIgnored var trace: ((String) -> Void)?
     @ObservationIgnored private let console: ConsoleSignIn
     @ObservationIgnored private var server: LocalServer!
     @ObservationIgnored private var hotKey: HotKey!
@@ -61,7 +93,7 @@ import SkydiveMac
     @ObservationIgnored private var visitor: Requester?
     @ObservationIgnored private var personSaidNo = false
     /// Their own requests that have not started yet.
-    @ObservationIgnored private var requests: [String] = []
+    @ObservationIgnored private var requests: [(String, Manner)] = []
     @ObservationIgnored var showPanel: () -> Void = {}
     @ObservationIgnored var hidePanel: () -> Void = {}
     @ObservationIgnored var focusPanel: () -> Void = {}
@@ -80,8 +112,10 @@ import SkydiveMac
     }
 
     /// `live` is off when drawing the interface for tests, so nothing is listened to or registered.
-    init(live: Bool = true, prefs: Prefs = .load(), client: (any ModelClient)? = nil) {
+    init(live: Bool = true, prefs: Prefs = .load(), client: (any ModelClient)? = nil, stage: Stage? = nil) {
         self.prefs = prefs
+        self.stage = stage
+        speaker.choose(voice: prefs.voiceID, pace: prefs.voicePace.rate)
         engine = Engine(overlay: overlay)
         let console = ConsoleSignIn()
         self.console = console
@@ -89,7 +123,7 @@ import SkydiveMac
         flight = Flight(client: client ?? AnthropicClient { again in
             if let t = await console.token(fresh: again) { return .token(t) }
             return KeyStore.load().map(Credential.key)
-        }, cockpit: engine, config: prefs.flight, refusals: refusals) { [weak self] e in
+        }, cockpit: stage?.mac ?? engine, config: prefs.flight, refusals: refusals) { [weak self] e in
             Task { @MainActor in self?.handle(e) }
         }
         ears = Ears { [weak self] e in Task { @MainActor in self?.handle(e) } }
@@ -129,6 +163,7 @@ import SkydiveMac
         Task { await engine.update(options); await flight.update(config) }
         if prefs.shortcut != old.shortcut, let hotKey { shortcutTaken = !hotKey.set(prefs.shortcut) }
         if prefs.allowsMCP != old.allowsMCP { prefs.allowsMCP ? startServer() : server.stop() }
+        speaker.choose(voice: prefs.voiceID, pace: prefs.voicePace.rate)
     }
 
     private func startServer() {
@@ -138,6 +173,7 @@ import SkydiveMac
     func shutDown() {
         server.stop()
         ears.stop()
+        endTalk()
         overlay.clear(animated: false)
     }
 
@@ -176,7 +212,8 @@ import SkydiveMac
     func toggle() {
         if isPanelVisible(), !isWorking { return close() }
         openAndFocus()
-        if prefs.listensOnOpen, !micOn, hasAccount { toggleMic() }
+        guard hasAccount, !micOn, !isTalking else { return }
+        if prefs.talksOnOpen { toggleTalk() } else if prefs.listensOnOpen { toggleMic() }
     }
 
     func openAndFocus() {
@@ -188,12 +225,13 @@ import SkydiveMac
 
     func close() {
         if micOn { toggleMic() }
+        endTalk()
         voice.hush()
         hidePanel()
         watch.stop(after: .zero)
     }
 
-    func send(_ text: String) {
+    func send(_ text: String, _ how: Manner = .typed) {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
         if let q = question {
@@ -201,46 +239,69 @@ import SkydiveMac
             answer(false)  // anything else is a change of plan
             if guest != nil { return }
         }
-        guard hasAccount else { return show(problem: "Connect Claude in Settings to start.") }
-        guard Permission.screen.isGranted, Permission.accessibility.isGranted else {
-            openSetup()
-            return show(problem: "Claude Skydive needs two permissions before it can fly.")
+        if stage == nil {
+            guard hasAccount else { return show(problem: "Connect Claude in Settings to start.") }
+            guard Permission.screen.isGranted, Permission.accessibility.isGranted else {
+                openSetup()
+                return show(problem: "Claude Skydive needs two permissions before it can fly.")
+            }
         }
         voice.hush()
+        quiet()
+        (hushed, awaitingStart) = (false, isTalking)
         refusals.drop { $0 == .person }  // a new request of their own is a fresh start
         if !isWorking { overlay.clear(animated: true) }
         begin()
         shared.busy = true
         engine.hands.forgive()
-        handOver(text)
+        handOver(text, how)
     }
 
     /// One at a time: what a connected app was doing ends, and it lets go, before their own request starts.
-    private func handOver(_ text: String) {
+    private func handOver(_ text: String, _ how: Manner) {
         let hadGuest = guest != nil
         guest = nil
-        requests.append(text)
-        Task {
+        requests.append((text, how))
+        inOrder { [self] in
             if hadGuest { await server.haltAll() }
             await watch.untilFree()
             if hadGuest { await engine.releaseEverything() }
-            while !requests.isEmpty { await flight.submit(requests.removeFirst()) }  // none are left after Stop
+            while !requests.isEmpty { let (text, how) = requests.removeFirst(); await flight.submit(text, how) }  // none are left after Stop
+            if requests.isEmpty, awaitingStart { awaitingStart = false }  // it was stopped before it began
         }
     }
 
+    /// Runs after everything queued before it: a hold must not overtake the message it was waiting for.
+    private func inOrder(_ work: @escaping @MainActor () async -> Void) {
+        let before = chain
+        chain = Task { await before?.value; await work() }
+    }
+
+    /// While someone is talking to it, Claude starts no new step.
+    private func hold(_ on: Bool) {
+        guard holding != on else { return }
+        holding = on
+        let flight = self.flight!
+        inOrder { await flight.hold(on) }
+    }
+
     private func begin() {
-        watch.keepOn()
-        giveWay()  // our own windows must not be what Claude types into
-        engine.hands.start()
-        overlay.setGlow(true)
+        if stage == nil {
+            watch.keepOn()
+            giveWay()  // our own windows must not be what Claude types into
+            engine.hands.start()
+            overlay.setGlow(true)
+        }
         phase = .working
         reply = ""
         status = "Looking"
+        tellLine()  // from now on "okay" is a nod
     }
 
     func stop() {
         answer(false)
         voice.hush()
+        quiet()
         let flight = self.flight!, server = self.server!
         Task { await flight.stop(); await server.haltAll() }
         if guest != nil {
@@ -260,16 +321,32 @@ import SkydiveMac
     }
 
     private func handle(_ e: FlightEvent) {
+        trace?("claude: \(e)")
         switch e {
-        case .started(let t): request = t; begin()
+        case .started(let t):
+            request = t
+            begin()
+            (awaitingStart, pendingBreak, chunker) = (false, false, SpeechChunker())
+            line?.tell(.newAnswer)
         case .status(let s): if isWorking { status = s }
-        case .newLine: reply = ""
-        case .say(let t): reply += t
+        case .newLine:
+            (reply, pendingBreak) = ("", false)
+            sayRest()
+            line?.tell(.newNote)
+        case .say(let t):
+            // A break shows only if more follows, so the panel never ends on an empty line.
+            if t == "\n" { pendingBreak = !reply.isEmpty } else { reply += (pendingBreak ? "\n" : "") + t; pendingBreak = false }
+            if !awaitingStart, !hushed { chunker.add(t).forEach(say) }
         case .usage(let u): usage = u
         case .firstAction(let s): firstAction = s
-        case .finished(let words): finish(.done, words); if prefs.speaksReplies { voice.say(words) }
+        case .finished(let words):
+            // Said already if Claude wrote it. If the app wrote it, such as "Done.", it is said now.
+            let isNew = !reply.contains(words.prefix(40))
+            sayRest()
+            finish(.done, SpokenText.clean(words).isEmpty && isTalking ? "" : words)
+            if isTalking { if isNew, !hushed { say(SpokenText.clean(words)) } } else if prefs.speaksReplies { voice.say(words) }
         case .stopped: finish(.done, "Stopped.")
-        case .failed(let m): finish(.problem, m)
+        case .failed(let m): finish(.problem, m); if !hushed { say(m) }
         }
     }
 
@@ -278,15 +355,22 @@ import SkydiveMac
         phase = p
         reply = words
         status = ""
-        overlay.setGlow(false)
-        engine.hands.stop()
-        watch.stop(after: .seconds(20))
+        if stage == nil {
+            overlay.setGlow(false)
+            engine.hands.stop()
+            watch.stop(after: .seconds(20))
+        }
+        tellLine()
     }
 
-    private func show(problem: String) { phase = .problem; reply = problem; status = "" }
+    private func show(problem: String) {
+        if isWorking { reply = problem } else { (phase, reply, status) = (.problem, problem, "") }
+        say(problem)
+    }
 
     /// Watching the screen costs power and shows the system's recording light, so it runs only around use.
     private func wake() {
+        guard stage == nil else { return }
         let engine = self.engine, console = self.console
         Task { await engine.warmUp() }
         Task { _ = await console.token() }  // ready before the first request needs it
@@ -308,6 +392,8 @@ import SkydiveMac
         personSaidNo = false
         question = q
         callForAttention()
+        tellLine()
+        if q.canAnswerInWords { say(q.text) }  // even after "be quiet": Claude can't go on without an answer
         return await withCheckedContinuation { pendingAnswer = $0 }
     }
 
@@ -318,7 +404,11 @@ import SkydiveMac
         pendingAnswer = nil
         c?.resume(returning: yes)
         engine.hands.forgive()
+        tellLine()
     }
+
+    /// For a stand-in Mac, which has no engine to ask through.
+    func approval(_ r: ApprovalRequest) async -> Bool { await ask(Question(text: r.question)) }
 
     /// For the buttons. Only a real click counts: nothing Claude sends to the Mac can approve itself.
     func clicked(_ yes: Bool) {
@@ -328,7 +418,7 @@ import SkydiveMac
 
     private func callForAttention() {
         showPanel()
-        NSSound(named: "Glass")?.play()
+        if !isTalking { NSSound(named: "Glass")?.play() }  // in a conversation the question is asked aloud
         NSApp.requestUserAttention(.criticalRequest)  // the Dock icon bounces until the person comes
     }
 
@@ -396,6 +486,7 @@ import SkydiveMac
     // MARK: Voice
 
     func toggleMic() {
+        if !micOn { endTalk() }  // one microphone, one way of listening
         micOn.toggle()
         micReady = false
         hearing = ""
@@ -422,13 +513,145 @@ import SkydiveMac
         }
     }
 
+    // MARK: Voice mode
+
+    func toggleTalk() {
+        if isTalking { return endTalk() }
+        guard hasAccount || stage != nil else { return show(problem: "Connect Claude in Settings to start.") }
+        if micOn { toggleMic() }
+        voice.hush()
+        (talk, talkMuted, hearing, hushed, awaitingStart, closing, canTalkOver, missedWords) = (.starting, false, "", false, false, false, true, false)
+        if !isWorking { reply = "" }
+        lineNumber += 1
+        let n = lineNumber
+        let line = VoiceLine(device: stage?.sound ?? LiveSound(), reader: AppleReader(), maker: speaker) { [weak self] e in
+            Task { @MainActor in if self?.lineNumber == n { self?.handle(e) } }
+        }
+        self.line = line
+        tellLine()
+        Task { await line.start() }
+        wake()
+    }
+
+    func endTalk() {
+        guard isTalking else { return }
+        let line = self.line
+        lineNumber += 1
+        (self.line, talk, talkMuted, hearing, level, claudeTalking, claudeLevel, closing) = (nil, .off, false, "", 0, false, 0, false)
+        idle?.cancel()
+        hold(false)
+        Task { await line?.stop() }
+    }
+
+    func toggleTalkMute() {
+        guard isTalking else { return }
+        talkMuted.toggle()
+        if talkMuted { hearing = ""; hold(false) }
+        line?.tell(.mute(talkMuted))
+    }
+
+    /// Plays a sentence in the chosen voice, for the settings window.
+    func tryVoice() { voice.say("Hi, I’m Claude. Tell me what to do, and talk over me whenever you like.", voice: prefs.voiceID, pace: prefs.voicePace.rate) }
+
+    private func say(_ text: String) { if talk == .on, !text.isEmpty { line?.tell(.say(text)) } }
+    private func sayRest() { if let rest = chunker.finish(), !awaitingStart, !hushed { say(rest) } }
+    /// Stops Claude's voice, not its work.
+    private func quiet() { chunker = SpeechChunker(); line?.tell(.hush) }
+    private func tellLine() { line?.tell(.expect(busy: isWorking, asked: question != nil)) }
+
+    private func handle(_ e: VoiceLine.Event) {
+        if let trace { if case .level = e {} else { trace("voice: \(e)") } }
+        switch e {
+        case .ready:
+            talk = .on
+            lastTalk = .now
+            idle = Task { [weak self] in
+                // An empty room with the radio on should not keep a microphone open, or run up a bill.
+                while !Task.isCancelled, let self {
+                    try? await Task.sleep(for: .seconds(30))
+                    if !Task.isCancelled, !self.isWorking, !self.claudeTalking, ContinuousClock.now - self.lastTalk > .seconds(600) {
+                        self.endTalk()
+                        if self.reply.isEmpty { self.reply = "Voice mode ended after ten quiet minutes." }
+                    }
+                }
+            }
+        case .level(let mic, let claude): (level, claudeLevel) = (level * 0.7 + mic * 0.3, claudeLevel * 0.6 + claude * 0.4)
+        case .hearing(let t):
+            if hearing.isEmpty, !isWorking { wake() }  // the picture is ready by the time they finish
+            (hearing, lastTalk, missedWords) = (t, .now, false)
+            hold(true)
+        case .cutIn: break
+        case .canTalkOver(let can): canTalkOver = can
+        case .talking(let on):
+            (claudeTalking, lastTalk) = (on, .now)
+            if !on, closing { endTalk() }
+        case .nothing: hearing = ""; hold(false)
+        case .missed:
+            missedWords = true
+            forgetMissed?.cancel()
+            forgetMissed = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(4))
+                if !Task.isCancelled { self?.missedWords = false }
+            }
+        case .heard(let h): (hearing, missedWords) = ("", false); heard(h)
+        case .failed(let m):
+            endTalk()
+            if isWorking { reply = m } else { (phase, reply, status) = (.problem, m, "") }
+        }
+    }
+
+    private func heard(_ h: VoiceLine.Heard) {
+        lastTalk = .now
+        // The few words that must work at once, whatever else is going on.
+        switch h.remark {
+        case .stop, .wait:
+            hold(false)
+            guard isWorking || question != nil else { return quiet() }
+            stop()
+            return say(h.remark == .stop ? "Okay, stopped." : "Okay, I’ll wait.")
+        case .quiet: hushed = true; hold(false); return quiet()
+        case .goodbye:
+            hold(false)
+            quiet()
+            say("Bye for now.")
+            let n = lineNumber
+            Task {
+                try? await Task.sleep(for: .milliseconds(400))  // by now it is being said
+                guard lineNumber == n else { return }
+                closing = true
+                if !claudeTalking { return endTalk() }
+                try? await Task.sleep(for: .seconds(4))
+                if lineNumber == n { endTalk() }
+            }
+            return
+        case .nod, .nothing: return hold(false)
+        case .request: break
+        }
+        if let q = question, q.canAnswerInWords {
+            switch SafetyPolicy.spokenAnswer(h.text) {
+            case true?:
+                hold(false)
+                // Nothing that comes out of a loudspeaker may give permission: not Claude's own voice, and not a video.
+                if h.mayBeEcho { return say("Say it once more.") }
+                if stage == nil, OtherSound.isPlaying() { return say("I can’t take a spoken yes while other sound is playing. Click the button instead.") }
+                return answer(true)
+            case false?: hold(false); return answer(false)
+            case nil: if SafetyPolicy.answer(h.text) == true || Remark.isYesHum(h.text) { hold(false); return say("To be sure, say “go ahead”.") }
+            }
+        } else if question != nil { hold(false); return say("Use the buttons for this one.") }
+        send(h.text, .spoken(cutOff: h.cutOff))  // with a question open, this is a change of plan
+        hold(false)
+    }
+
     // MARK: Pictures for tests and the README
 
     func pose(phase: Phase, status: String = "", request: String = "", reply: String = "", question: Question? = nil, mic: Bool = false, hearing: String = "",
-              guest: String? = nil, account: Account = .key, access: Access? = nil, refused: [Refusal] = []) {
+              guest: String? = nil, account: Account = .key, access: Access? = nil, refused: [Refusal] = [], talk: Talk = .off, muted: Bool = false, speaking: Bool = false,
+              talkOver: Bool = true, missed: Bool = false) {
+        (self.talk, talkMuted, claudeTalking, claudeLevel, canTalkOver, missedWords) = (talk, muted, speaking, speaking ? 0.08 : 0, talkOver, missed)
         (self.access, self.refused) = (access, refused)
         (self.phase, self.status, self.request, self.reply, self.question) = (phase, status, request, reply, question)
         (micOn, micReady, self.hearing, self.guest, self.account) = (mic, mic, hearing, guest, account)
-        level = mic ? 0.05 : 0
+        level = mic || (talk == .on && !hearing.isEmpty) ? 0.05 : 0
     }
 }

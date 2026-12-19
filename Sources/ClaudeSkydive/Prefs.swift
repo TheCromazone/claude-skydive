@@ -65,6 +65,14 @@ enum Shortcut: String, CaseIterable, Identifiable, Codable {
     }
 }
 
+enum VoicePace: String, CaseIterable, Identifiable, Codable {
+    case slower, normal, faster
+    var id: String { rawValue }
+    var name: String { rawValue.capitalized }
+    /// On the synthesiser's scale, where 0.5 is its usual speed.
+    var rate: Float { self == .slower ? 0.44 : self == .faster ? 0.55 : 0.5 }
+}
+
 /// Everything the person can change, saved as one small record.
 struct Prefs: Codable, Equatable {
     var model = ClaudeModel.opus
@@ -76,6 +84,10 @@ struct Prefs: Codable, Equatable {
     var instructions = ""
     var speaksReplies = false
     var listensOnOpen = false
+    /// nil: the best voice installed for their language.
+    var voiceID: String?
+    var voicePace = VoicePace.normal
+    var talksOnOpen = false
     var shortcut = Shortcut.controlOptionSpace
     var allowsMCP = false
     var sharpPictures = false
@@ -89,6 +101,7 @@ struct Prefs: Codable, Equatable {
         model = get(.model, .opus); effort = get(.effort, .low); fastMode = get(.fastMode, false); speed = get(.speed, .balanced)
         asksFirst = get(.asksFirst, true); extraBlockedApps = get(.extraBlockedApps, [:]); instructions = get(.instructions, "")
         speaksReplies = get(.speaksReplies, false); listensOnOpen = get(.listensOnOpen, false); shortcut = get(.shortcut, .controlOptionSpace)
+        voiceID = get(.voiceID, nil); voicePace = get(.voicePace, .normal); talksOnOpen = get(.talksOnOpen, false)
         allowsMCP = get(.allowsMCP, false); sharpPictures = get(.sharpPictures, false); finishedSetup = get(.finishedSetup, false)
     }
 

@@ -15,6 +15,23 @@ public enum FlightEvent: Sendable, Equatable {
     case firstAction(Double)
 }
 
+/// How a message reached us.
+public enum Manner: Sendable, Equatable {
+    case typed
+    /// Spoken in a live conversation. `cutOff` is what they had heard of Claude's words, if they talked over them.
+    case spoken(cutOff: String? = nil)
+
+    func wrap(_ text: String) -> String {
+        switch self {
+        case .typed: return "The person says: " + text
+        case .spoken(nil): return "The person says, out loud: " + text
+        case .spoken(let heard?):
+            return "The person cut in while you were speaking. They had heard "
+                + (heard.isEmpty ? "nothing yet" : "up to “…\(heard.suffix(160))”") + ". They say, out loud: " + text
+        }
+    }
+}
+
 /// A running conversation with Claude about this Mac.
 ///
 /// `submit` either starts a request or steers the one in progress. History is only ever added to:
@@ -29,11 +46,13 @@ public actor Flight {
     private var history: [JSONValue] = []
     private var pictures = 0
     private var recap: [String] = []
-    private var pendingText: [String] = []
+    private var pendingText: [(text: String, how: Manner)] = []
     private var pendingTypingNotice: String?
     private var loop: Task<Void, Never>?
     private var reader: Task<MessageAssembler, any Error>?
     private var runner: BatchRunner?
+    private var progress: Progress?
+    private var isHolding = false
     private var stopping = false
     private var total = TokenUsage()
 
@@ -63,10 +82,11 @@ public actor Flight {
 
     private func startFresh() { history = []; pictures = 0 }
 
-    public func submit(_ text: String) async {
+    public func submit(_ text: String, _ how: Manner = .typed) async {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty else { return }
-        pendingText.append(text)
+        pendingText.append((text, how))
+        progress?.silence()  // nothing more from a reply that no longer fits
         emit(.started(text))
         if loop != nil {
             await runner?.halt(Self.steered)
@@ -81,10 +101,17 @@ public actor Flight {
         guard let loop else { return }
         stopping = true
         pendingText = []
+        progress?.silence()
         await runner?.halt("Stopped by the person.")
         reader?.cancel()
         loop.cancel()
         await loop.value
+    }
+
+    /// While someone is talking, no new step starts: what they say may change it.
+    public func hold(_ on: Bool) async {
+        isHolding = on
+        await runner?.hold(on)
     }
 
     /// For tests and callers that need to know when the current request ends.
@@ -176,6 +203,7 @@ public actor Flight {
         let emit = self.emit
         let runner = BatchRunner(cockpit: cockpit, policy: config.policy, snapshot: snapshot, refusals: refusals) { emit(.status($0)) }
         self.runner = runner
+        if isHolding { await runner.hold(true) }
         let (items, feed) = AsyncStream<BatchItem>.makeStream()
         let actions = Task { await runner.run(items) }
         let request = ModelRequest.build(config: config, messages: history)
@@ -201,6 +229,7 @@ public actor Flight {
         var attempt = 0
         while true {
             let progress = Progress()
+            self.progress = progress
             let client = self.client, emit = self.emit
             let task = Task { () throws -> MessageAssembler in
                 var message = MessageAssembler()
@@ -210,9 +239,13 @@ public actor Flight {
                         for output in try message.apply(event) {
                             progress.begin()
                             switch output {
-                            case .text(let t):
-                                if !spoke { emit(.newLine); spoke = true }
-                                emit(.say(t))
+                            case .text(let t), .note(let t):
+                                progress.unlessSilenced {
+                                    if !spoke { emit(.newLine); spoke = true }
+                                    emit(.say(t))
+                                }
+                            case .pause:
+                                if spoke { progress.unlessSilenced { emit(.say("\n")) } }
                             case .typing(let id, let t): feed.yield(.typing(id: id, t))
                             case .call(let c): feed.yield(.call(c))
                             }
@@ -277,8 +310,8 @@ public actor Flight {
             blocks.append(["type": "text", "text": .string(notice)])
             pendingTypingNotice = nil
         }
-        recap += pendingText.map { "person: " + $0.prefix(200) }
-        blocks += pendingText.map { ["type": "text", "text": .string("The person says: " + $0)] }
+        recap += pendingText.map { "person: " + $0.text.prefix(200) }
+        blocks += pendingText.map { ["type": "text", "text": .string($0.how.wrap($0.text))] }
         return blocks
     }
 
@@ -296,9 +329,12 @@ public actor Flight {
 
 private final class Progress: @unchecked Sendable {
     private let lock = NSLock()
-    private var begun = false
+    private var begun = false, silenced = false
     var hasBegun: Bool { lock.withLock { begun } }
     func begin() { lock.withLock { begun = true } }
+    /// Once this returns, nothing more is said: a word that was on its way is out, and no other follows.
+    func silence() { lock.withLock { silenced = true } }
+    func unlessSilenced(_ say: () -> Void) { lock.withLock { if !silenced { say() } } }
 }
 
 extension Duration {

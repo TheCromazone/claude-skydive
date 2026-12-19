@@ -28,6 +28,7 @@ public actor BatchRunner {
     private let refusals: Refusals, requester: Requester
     private var handsOn = 0
     private var haltReason: String?
+    private var heldSince: ContinuousClock.Instant?
     private var typed: [String: String] = [:]
     private var typingTarget: [String: TargetInfo] = [:]
     private var deferredTyping: Set<String> = []
@@ -53,6 +54,17 @@ public actor BatchRunner {
     /// Stops before the next action. The one already running finishes.
     public func halt(_ reason: String) { if haltReason == nil { haltReason = reason } }
 
+    /// Someone is talking, and may be about to change the plan, so the next step waits for them to finish.
+    public func hold(_ on: Bool) { heldSince = on ? (heldSince ?? .now) : nil }
+    /// A radio must not keep Claude waiting for ever.
+    static let longestHold = Duration.seconds(12)
+
+    private func waitWhileHeld() async {
+        while let since = heldSince, haltReason == nil, ContinuousClock.now - since < Self.longestHold, !Task.isCancelled {
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+    }
+
     public func run(_ items: AsyncStream<BatchItem>) async -> [ToolOutcome] {
         await cockpit.startWatching()  // what they did before this can't be counted
         handsOn = await cockpit.handsOnCount()
@@ -72,6 +84,7 @@ public actor BatchRunner {
     /// Types text that is still arriving. Anything from the first line break on waits for the full, reviewed
     /// text, because Return can send a message or run a command.
     private func typeAhead(_ id: String, _ text: String) async {
+        await waitWhileHeld()
         guard haltReason == nil, !deferredTyping.contains(id) else { return }
         var chunk = text
         if let i = text.firstIndex(where: { $0.isNewline || $0 == "\t" }) {
@@ -230,6 +243,7 @@ public actor BatchRunner {
     }
 
     private func finish(_ call: ToolCall) async {
+        await waitWhileHeld()
         if let haltReason {
             outcomes.append(failure(call, haltReason))
             return
