@@ -36,7 +36,12 @@ import SkydiveMac
         func type(_ text: String) async throws { lock.withLock { _steps.append((room.now, "type \(text)")) } }
         func releaseEverything() async {}
         func draw(_ drawing: Drawing, on snapshot: Snapshot) async {}
-        func open(_ what: String) async throws -> String { lock.withLock { _steps.append((room.now, "open \(what)")) }; return "\(what) is in front." }
+        func open(_ what: String) async throws -> String {
+            // Like a real Mac, it knows apps by their names only: "the calendar" is for Claude to work out.
+            guard ["notes", "calendar", "mail", "safari"].contains(what.lowercased()) else { throw ActionError.failed("There is no app called “\(what)” on this Mac.") }
+            lock.withLock { _steps.append((room.now, "open \(what)")) }
+            return "\(what) is in front."
+        }
         func outline(on snapshot: Snapshot) async -> String { "" }
         func switchDisplay(to index: Int) async throws {}
         func approve(_ request: ApprovalRequest) async -> Bool { await ask?(request) ?? false }
@@ -374,6 +379,18 @@ import SkydiveMac
             note("W-08", "“okay” while it works in silence → it carries on", "messages to Claude: \(messages); longest wait between steps: \(f(gap)) (0.6 s when nothing holds it); steps done: \(times.count) of 12; ended with “\(s.model.reply)”",
                  messages == 1 && gap <= 0.8 && times.count == 12 && s.model.reply == "All done.")
             keep(s, "13-nod-at-work"); s.close()
+        }
+        if wanted("W-09") {
+            let s = Scene(person: person, chat)
+            _ = await s.open()
+            let end = await s.say("Scroll down.")
+            _ = await s.until(6) { !s.mac.steps.isEmpty }
+            let step = s.mac.steps.first
+            let sound = await s.room.waitUntilClaude(talks: true, from: end, limit: 4)
+            await s.settle()
+            note("W-09", "“scroll down” runs without Claude, and is confirmed aloud", "requests: \(s.claude.asked.count); step “\(step?.what.prefix(20) ?? "none")” \(f(step.map { $0.time - end })) after the last word; heard: \(sound != nil), “\(s.model.reply)”",
+                 s.claude.asked.isEmpty && s.mac.steps.count == 1 && step!.what.hasPrefix("scroll") && step!.time - end <= 1.5 && sound != nil && s.model.reply == "Scrolled down.")
+            keep(s, "14-instant"); s.close()
         }
         if wanted("W-06") {
             let s = working()

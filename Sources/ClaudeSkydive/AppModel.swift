@@ -1,7 +1,10 @@
 import AppKit
 import Observation
+import os
 import SkydiveCore
 import SkydiveMac
+
+private let log = Logger(subsystem: "dev.claudeskydive.app", category: "app")
 
 /// The app's state, and the one place that connects the panel, Claude, the Mac and the microphone.
 @MainActor @Observable final class AppModel {
@@ -88,6 +91,9 @@ import SkydiveMac
     @ObservationIgnored private var pendingAnswer: CheckedContinuation<Bool, Never>?
     @ObservationIgnored private var watch: WatchTimer!
     @ObservationIgnored private let shared = Shared()
+    @ObservationIgnored private let isLive: Bool
+    /// `--doctor` posts this to have the open app look at its permissions again.
+    nonisolated static let readinessAsked = Notification.Name("dev.claudeskydive.app.readiness")
     @ObservationIgnored private let refusals = Refusals()
     /// Who `guest` really is.
     @ObservationIgnored private var visitor: Requester?
@@ -115,6 +121,7 @@ import SkydiveMac
     init(live: Bool = true, prefs: Prefs = .load(), client: (any ModelClient)? = nil, stage: Stage? = nil) {
         self.prefs = prefs
         self.stage = stage
+        isLive = live
         speaker.choose(voice: prefs.voiceID, pace: prefs.voicePace.rate)
         engine = Engine(overlay: overlay)
         let console = ConsoleSignIn()
@@ -154,10 +161,28 @@ import SkydiveMac
         hotKey = HotKey { [weak self] in self?.toggle() }
         shortcutTaken = !hotKey.set(prefs.shortcut)
         if prefs.allowsMCP { startServer() }
+        DistributedNotificationCenter.default().addObserver(forName: Self.readinessAsked, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.noteReadiness() }
+        }
+        noteReadiness()
+    }
+
+    /// Writes down whether the app can work, for `--doctor` and for anyone setting it up. Facts only, never a key or a word of the person's.
+    func noteReadiness() {
+        guard isLive else { return }
+        let v = ProcessInfo.processInfo.operatingSystemVersion
+        let r = Readiness(app: Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev",
+                          macOS: "\(v.majorVersion).\(v.minorVersion).\(v.patchVersion)",
+                          accessibility: Permission.accessibility.isGranted, screenRecording: Permission.screen.isGranted,
+                          inputMonitoring: Permission.input.isGranted,
+                          account: account == .console ? .console : account == .key ? .key : .none,
+                          connections: prefs.allowsMCP, showMode: prefs.showOnly, stableSignature: Signature.isStable)
+        do { try r.write(to: Readiness.url(in: LocalServer.folder)) } catch { log.error("readiness not written") }
     }
 
     private func prefsChanged(from old: Prefs) {
         prefs.save()
+        noteReadiness()
         shared.policy = prefs.policy
         let engine = self.engine, flight = self.flight!, options = prefs.engine, config = prefs.flight
         Task { await engine.update(options); await flight.update(config) }
@@ -182,7 +207,7 @@ import SkydiveMac
     func refreshAccount() {
         account = KeyStore.exists() ? .key : .none
         let console = self.console
-        Task { if await console.token() != nil { account = .console } }
+        Task { if await console.token() != nil { account = .console }; noteReadiness() }
     }
 
     /// Returns what went wrong, if anything did.
@@ -192,6 +217,7 @@ import SkydiveMac
         defer { isSigningIn = false }
         do { try await console.signIn() } catch { return error as? ConsoleSignIn.Problem ?? .notFinished }
         account = .console
+        noteReadiness()
         NSApp.activate()
         return nil
     }
@@ -201,6 +227,7 @@ import SkydiveMac
     func signOut() async -> Bool {
         guard await console.signOut() else { return false }
         account = KeyStore.exists() ? .key : .none
+        noteReadiness()
         return true
     }
 
@@ -240,8 +267,10 @@ import SkydiveMac
             if guest != nil { return }
         }
         if stage == nil {
-            guard hasAccount else { return show(problem: "Connect Claude in Settings to start.") }
+            // "Scroll down" and the like need no model, so they work before Claude is connected.
+            guard hasAccount || (prefs.instantCommands && InstantCommand.mayBeOne(text)) else { return show(problem: "Connect Claude in Settings to start.") }
             guard Permission.screen.isGranted, Permission.accessibility.isGranted else {
+                noteReadiness()
                 openSetup()
                 return show(problem: "Claude Skydive needs two permissions before it can fly.")
             }
@@ -374,6 +403,7 @@ import SkydiveMac
         let engine = self.engine, console = self.console
         Task { await engine.warmUp() }
         Task { _ = await console.token() }  // ready before the first request needs it
+        noteReadiness()
         if !isWorking { watch.stop(after: .seconds(60)) }
     }
 

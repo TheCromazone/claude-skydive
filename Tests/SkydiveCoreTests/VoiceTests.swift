@@ -403,9 +403,10 @@ private func feed(_ t: inout TurnTaker, _ level: Float, _ seconds: Double, over 
 
         let claude = C([C.reply([C.text("Hello.")])])
         let f = Flight(client: claude, cockpit: FakeMac()) { _ in }
-        await f.submit("Open Notes", .spoken())
+        await f.submit("Tidy my notes", .spoken())
         await f.waitUntilIdle()
-        #expect(claude.requests[0].body["messages"]?.array?.last?["content"]?.array?.last?["text"] == "The person says, out loud: Open Notes")
+        try #require(claude.requests.count == 1)
+        #expect(claude.requests[0].body["messages"]?.array?.last?["content"]?.array?.last?["text"] == "The person says, out loud: Tidy my notes")
     }
 
     @Test func thePromptExplainsSpeakingAndOnlyModelsThatWriteNotesAreAskedForThem() {
@@ -471,6 +472,43 @@ private func feed(_ t: inout TurnTaker, _ level: Float, _ seconds: Double, over 
         await f.hold(false)
         await f.waitUntilIdle()
         #expect(mac.log.contains("leftx1@1,1"))
+    }
+
+    @Test func aHoldKeepsAnInstantStepWaitingToo() async throws {
+        let claude = C([]), mac = FakeMac(), e = Events()
+        let f = Flight(client: claude, cockpit: mac) { e.add($0) }
+        await f.hold(true)
+        await f.submit("Scroll down.", .spoken())
+        try await Task.sleep(for: .milliseconds(400))
+        #expect(!mac.log.contains { $0.hasPrefix("scroll") })
+        await f.hold(false)
+        await f.waitUntilIdle()
+        #expect(mac.log.contains { $0.hasPrefix("scroll") })
+        #expect(e.ending == .finished("Scrolled down.") && claude.requests.isEmpty)
+    }
+
+    @Test func claudeIsToldWhenAnInstantCommandCutItOff() async throws {
+        let claude = C([C.reply([C.text("On Monday you have the dentist at nine.")]), C.reply([C.text("Further down.")])]), mac = FakeMac()
+        let f = Flight(client: claude, cockpit: mac) { _ in }
+        for (text, how) in [("What is on Monday?", Manner.spoken()), ("Scroll down.", .spoken(cutOff: "On Monday you")), ("Where am I?", .spoken())] {
+            await f.submit(text, how)
+            await f.waitUntilIdle()
+        }
+        try #require(claude.requests.count == 2)
+        let said = (claude.requests[1].body["messages"]?.array?.last?["content"]?.array ?? []).compactMap { $0["text"]?.string }.joined(separator: "\n")
+        #expect(said.contains("They had heard up to “…On Monday you”. They say, out loud: Scroll down. (Scrolled down.)"))
+        #expect(said.hasSuffix("The person says, out loud: Where am I?"))
+    }
+
+    @Test func openingWhatTheMacDoesNotKnowKeepsHowItWasSaid() async throws {
+        let claude = C([C.reply([C.text("I opened it.")])]), mac = FakeMac()
+        mac.failOn = "open:Flurble"
+        let f = Flight(client: claude, cockpit: mac) { _ in }
+        await f.submit("Open Flurble.", .spoken())
+        await f.waitUntilIdle()
+        try #require(claude.requests.count == 1)
+        let said = (claude.requests[0].body["messages"]?.array?.last?["content"]?.array ?? []).compactMap { $0["text"]?.string }.joined(separator: "\n")
+        #expect(said.hasSuffix("The person says, out loud: Open Flurble."))
     }
 
     @Test func stopWorksDuringAHold() async throws {

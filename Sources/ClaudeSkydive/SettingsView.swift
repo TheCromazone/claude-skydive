@@ -191,6 +191,16 @@ struct SettingsView: View {
                     Text("Ask before risky steps")
                     Text("Sending, deleting, buying, running commands and similar. With this off, Claude goes ahead on its own judgement.")
                 }
+                Toggle(isOn: $model.prefs.showOnly) {
+                    Text("Show mode")
+                    Text("Claude draws on the screen and explains, and never clicks, types, scrolls or opens anything. Claude Code and Claude Desktop are held to it too.")
+                }
+            }
+            Section {
+                Toggle(isOn: $model.prefs.instantCommands) {
+                    Text("Instant commands")
+                    Text("“Scroll down”, “next tab”, “press cmd+t”, “open Safari” and the like run at once, without waiting for Claude. They pass the same checks.")
+                }
             }
             Section {
                 ForEach(model.prefs.extraBlockedApps.sorted { $0.value < $1.value }, id: \.key) { id, name in

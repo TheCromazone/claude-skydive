@@ -215,7 +215,7 @@ struct PillView: View {
         }
         if model.isWorking { return model.guest == nil ? "Change the plan any time" : "In use by a connected app" }
         if model.micOn { return model.micReady ? "Listening. Just talk" : "Starting the microphone…" }
-        return "What should we do?"
+        return model.prefs.showOnly ? "What should I show you?" : "What should we do?"
     }
 
     private var buttons: some View {

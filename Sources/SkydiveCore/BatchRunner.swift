@@ -11,6 +11,10 @@ public struct ToolOutcome: Sendable, Equatable {
     public var isError: Bool
     public var image: Data?
     var personTookOver = false
+    /// The person answered no to a question about this step.
+    var declined = false
+    /// A rule refused it. Trying another way would not help.
+    var refused = false
 }
 
 /// Runs one reply's actions in order, as they arrive, while the reply is still being written.
@@ -242,6 +246,13 @@ public actor BatchRunner {
         return ToolOutcome(call: call, text: message, isError: true, image: nil, personTookOver: takeover)
     }
 
+    private func failure(_ call: ToolCall, _ reason: String, because e: ActionError?) -> ToolOutcome {
+        var o = failure(call, reason)
+        if case .declined = e { o.declined = true }
+        if case .blocked = e { o.refused = true }
+        return o
+    }
+
     private func finish(_ call: ToolCall) async {
         await waitWhileHeld()
         if let haltReason {
@@ -254,7 +265,7 @@ public actor BatchRunner {
         } catch {
             let e = error as? ActionError
             let message = e?.message ?? (error is CancellationError ? "Stopped." : error.localizedDescription)
-            outcomes.append(failure(call, message))
+            outcomes.append(failure(call, message, because: e))
             if haltReason == nil {
                 if case .interrupted = e { haltReason = Self.personTookOver } else { haltReason = Self.skippedAfterFailure }
             }
@@ -348,6 +359,7 @@ public actor BatchRunner {
             return ("Drawn. The person sees it; your pictures do not include it.", nil)
         case "open":
             guard let what = input["target"]?.string, !what.isEmpty else { throw ActionError.invalid("open needs \"target\".") }
+            guard !policy.showOnly else { throw ActionError.blocked(SafetyPolicy.showOnlyText) }
             if await personIsBusy() { throw ActionError.interrupted(Self.personTookOver) }
             try await waitUntilStoppable()
             status("Opening \(what.prefix(40))")

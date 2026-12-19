@@ -51,6 +51,8 @@ public struct FlightConfig: Sendable, Equatable {
     public var policy = SafetyPolicy()
     /// Replies per request before the engine stops and checks in.
     public var turnLimit = 80
+    /// Simple requests such as "scroll down" run at once, without a model. See `InstantCommand`.
+    public var instantCommands = true
     public init() {}
 }
 
@@ -102,9 +104,15 @@ public enum Prompt {
     - If what was heard was clearly not meant for you, such as someone else in the room, do not mention it: carry on with the work, or if there is none, reply with a single "." which is not spoken.
     """
 
-    static func system(custom: String) -> String {
+    static let showOnly = """
+    Show mode
+    - The person has turned on Show mode. You can look, zoom, read controls, draw and ask, and nothing else: clicks, typing, key presses, scrolling, dragging and `open` are refused.
+    - So show them. Draw on the screen where to click or what to press, and explain briefly. If they want you to do it for them, tell them to turn off Show mode in Settings, Control.
+    """
+
+    static func system(custom: String, showOnly: Bool = false) -> String {
         let c = custom.trimmingCharacters(in: .whitespacesAndNewlines)
-        return c.isEmpty ? system : system + "\n\nThe person's standing instructions\n" + c
+        return system + (showOnly ? "\n\n" + Self.showOnly : "") + (c.isEmpty ? "" : "\n\nThe person's standing instructions\n" + c)
     }
 
     public static let ownTools: [JSONValue] = [
@@ -152,7 +160,7 @@ public struct ModelRequest: Sendable {
             "model": .string(config.model.rawValue),
             "max_tokens": 16000,
             "stream": true,
-            "system": .string(Prompt.system(custom: config.customInstructions)),
+            "system": .string(Prompt.system(custom: config.customInstructions, showOnly: config.policy.showOnly)),
             "tools": .array([["type": "computer_toolset_20260801"]] + Prompt.ownTools),
             "thinking": ["type": "adaptive"],
             "output_config": ["effort": .string(config.effort.rawValue)],
