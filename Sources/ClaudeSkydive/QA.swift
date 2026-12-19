@@ -4,12 +4,23 @@ import SkydiveCore
 import SkydiveMac
 import SwiftUI
 
-/// Command line helpers for building and testing. None of them touch other apps or the network.
+/// Command line helpers for setting up, building and testing. None of them touch other apps or the network.
+///   --doctor [--json]      say whether the app is ready to work, and what to fix if not; exits 0 when it is
+///   --print-config         print the lines that connect Claude Code and Claude Desktop
 ///   --icon <folder>        write the icon files
 ///   --pictures <folder>    photograph the app's own windows in each state
 ///   --hear <audio file>    run a recording through speech recognition and print what was heard
 enum QA {
     @MainActor static func run(_ args: [String]) -> Bool {
+        switch args.dropFirst().first {
+        case "--doctor": doctor(json: args.contains("--json"))
+        case "--print-config":
+            print("Claude Code: run this once in Terminal\n\(SettingsView.codeCommand)\n\n"
+                + "Claude Desktop: add this to claude_desktop_config.json, then reopen it\n\(SettingsView.desktopConfig)\n\n"
+                + "Then turn on “Let Claude Desktop and Claude Code connect” in Claude Skydive’s Settings, Connect.")
+            exit(0)
+        default: break
+        }
         guard args.count == 3 else { return false }
         let out = URL(fileURLWithPath: args[2])
         switch args[1] {
@@ -37,6 +48,23 @@ enum QA {
             return true
         default: return false
         }
+    }
+
+    /// macOS gives the permissions to the app, not to the Terminal this runs in, so the open app is asked what it has.
+    private static func doctor(json: Bool) -> Never {
+        let file = Readiness.url(in: LocalServer.folder)
+        func written() -> Date? { (try? FileManager.default.attributesOfItem(atPath: file.path))?[.modificationDate] as? Date }
+        let me = ProcessInfo.processInfo.processIdentifier
+        let running = NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "dev.claudeskydive.app")
+            .contains { $0.processIdentifier != me }
+        if running {
+            let before = written()
+            DistributedNotificationCenter.default().postNotificationName(AppModel.readinessAsked, object: nil, userInfo: nil, deliverImmediately: true)
+            for _ in 0..<30 where written() == before { usleep(50_000) }
+        }
+        let result = Doctor.result(Readiness.read(from: file), running: running)
+        print(json ? Doctor.json(result) : Doctor.text(result))
+        exit(result.ready ? 0 : 1)
     }
 
     @MainActor private static func start(_ work: @escaping @MainActor () async -> Void) {

@@ -14,8 +14,10 @@ foreground comes from that feature. All code and artwork here are original.
 
 - **Works in front of you.** It uses your real pointer and keyboard in whatever app is open.
 - **Starts early.** Each step runs as soon as Claude has written it, before the whole reply is finished.
+- **Skips Claude when it can.** "Scroll down", "next tab", "press cmd+t" and "open Safari" run at once, with no model call.
 - **Takes corrections.** Type or talk while it works, and it changes course.
 - **Points things out.** It can draw arrows, circles and labels on your screen to explain something.
+- **Shows without touching, if you want.** In Show mode it only draws and explains, and never clicks or types.
 - **Listens, if you want.** Speech becomes text on your Mac. Only the text is sent.
 
 ## What you need
@@ -58,6 +60,27 @@ Local Signing" from your login keychain if there is one, or with `SIGN_IDENTITY=
 macOS treats every build as a new app: if a switch is on but Set Up still says "Turn on", remove Claude Skydive from that list
 with the − button and add it again.
 
+`scripts/local-identity.sh` makes that certificate for you. It stays in your login keychain, no other Mac trusts it, and it
+changes nothing else. Build again afterwards and give the permissions once more; from then on they stay. The first build
+asks to use the new key: choose Always Allow.
+
+## Check the setup
+
+```bash
+"/Applications/Claude Skydive.app/Contents/MacOS/Claude Skydive" --doctor
+```
+
+It lists each permission and the account, says what to turn on and where, and exits with 0 only when the app is ready. Add
+`--json` for a script. macOS gives the permissions to the app, not to the Terminal you ask from, so the answer comes from the
+open app. The app also keeps it in `~/Library/Application Support/ClaudeSkydive/readiness.json`. That file holds facts
+such as "Screen Recording is on", never a key or anything seen, typed or said.
+
+`--print-config` in place of `--doctor` prints the lines that connect Claude Code and Claude Desktop.
+
+**Setting it up with a coding agent.** An agent such as Claude Code can clone, build and install this for you, and read
+`--doctor` to see what is left. Only you can turn on the permissions, connect an account and allow connections: the agent
+cannot do those for you, and should not try.
+
 ## Connect Claude
 
 1. **With your Claude plan, through Claude Code or Claude Desktop.** Turn on Settings, Connect, and copy the line it shows.
@@ -79,6 +102,31 @@ The app can't sign in to claude.ai with your plan directly, because Anthropic do
 
 Only one thing drives the Mac at a time. Your own request ends whatever Claude Code or Claude Desktop was doing there.
 
+### Instant commands
+
+These run on your Mac the moment you send them. Claude is not asked, so they need no account and cost nothing.
+
+| Say or type | What happens |
+|---|---|
+| scroll down, scroll up a bit, scroll down a lot, scroll right 20, scroll to the top | Scrolls what is under the pointer |
+| page down, next tab, previous tab, new tab, new window, zoom in, zoom out, actual size, reload, full screen | One key press |
+| press cmd+t, press command shift t, press return, press the escape key | Exactly the keys you name |
+| open Safari, open the Notes app, open github.com, open ~/Documents | Opens the app, web address, file or folder |
+| clear the drawings | Removes what Claude drew |
+| again, more, a little more | Repeats the one before, within a minute |
+
+Only a whole request in one of these forms counts. "Scroll down until you see the total", "open the last email from Ana" and
+everything else goes to Claude as before, and so does "open" for a name your Mac doesn't know. Nothing here types text,
+closes a window, quits an app or undoes anything, apart from the keys you name after "press". Each one passes the same
+checks as Claude's own steps: blocked apps, password fields, the question before a risky step, and you taking over. While
+Claude is in the middle of something, the same words steer Claude instead. Settings, Control turns them off.
+
+### Show mode
+
+Turn on Show mode in Settings, Control, or in the menu bar menu, when you want to learn where something is and do it
+yourself. Claude looks, draws on the screen and explains. Every click, key press, scroll, drag and "open" is refused on your
+Mac, whoever asks: the panel, an instant command, Claude Code or Claude Desktop.
+
 ## Safety
 
 Claude can make mistakes, and text on a page can try to mislead it. Stay at the screen while it works.
@@ -87,6 +135,7 @@ Claude can make mistakes, and text on a page can try to mislead it. Stay at the 
 
 - It asks before steps that look risky, such as Send, Delete, Buy or running a command. It goes by the button's label, so
   it can miss one with an unusual name.
+- In Show mode it does nothing but look, draw and ask. The refusal happens on your Mac, not in the model.
 - It doesn't click password fields or type into them. While any password field has focus, macOS hides the keyboard from
   other apps, so Esc couldn't stop Claude. It does nothing until the field loses focus.
 - It only acts while it can notice you. If macOS stops reporting your mouse and keyboard, or takes the permission away, it lets go
@@ -117,10 +166,20 @@ Four of the tests show small windows for a moment. Leave the mouse and keyboard 
 `scripts/build-app.sh --playground` also builds a harmless practice window, and `scripts/e2e.py <folder>` drives the real app
 against it. Add `--by-hand` to check that a real mouse and a real Esc key stop it.
 
+New in this version and tested only with a simulated Mac, not yet by hand in the real app: instant commands, Show mode,
+`--doctor` and its readiness file. `scripts/local-identity.sh` was tried in a keychain made for the test, where two
+different builds got the same signature; it has not been run on a login keychain.
+
 Tried by hand with a signed-in account: a short Calculator sum, finding and playing a song in Spotify, pressing Stop partway through a
 task, and taking over with the mouse. Tested only in simulation: use from Claude Code or Claude Desktop, and what happens when macOS
 stops reporting your input. Not tested yet: longer tasks, the browser sign-in with the real `ant` tool, live microphone use, and access
 to every app at once.
+
+## Ideas from other projects
+
+Instant commands, Show mode, the doctor check and the local signing certificate follow ideas from two other open-source
+apps of this kind, [Freefall](https://github.com/walidboulanouar/freefall) and [DeskDive](https://github.com/lymvista/DeskDive). No code or artwork was taken from
+either.
 
 ## Licence
 
