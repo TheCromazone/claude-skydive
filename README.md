@@ -181,6 +181,11 @@ While it works, pictures of your screen and your words go to Claude: straight to
 connected. Blocked apps are left out of the pictures. Nothing goes to the author of this project, and there is no tracking.
 The app's log on your Mac notes events such as "Esc twice", never what is on screen, typed or said.
 
+So that Claude can answer sooner, the app asks Anthropic's API to hold the conversation, pictures included, between requests.
+Then each request only has to send what is new. Anthropic says it holds this encrypted and in memory only, and deletes it
+within an hour of the last use: [data retention for message threads](https://platform.claude.com/docs/en/build-with-claude/message-threads#data-retention).
+That comes on top of how Anthropic treats any API request. Where an account can't use it, everything is sent each time, as before.
+
 Sound never leaves your Mac. In voice mode and dictation the microphone is turned into text on the Mac, and only that text is
 sent. Nothing you say is recorded or saved, and the microphone is off whenever voice mode and dictation are.
 
@@ -207,10 +212,11 @@ soon a turn ends, being talked over, nods, its own echo, "stop", and spoken appr
 recording of every scene to the folder.
 
 In real use, voice mode writes one line to the system log each time Claude starts to answer: how long you waited for its first
-sound, in seconds, and nothing of what was said. To read the last ten minutes:
+sound, in seconds, and nothing of what was said. Every reply from Claude adds another: whether all messages or only the new
+ones were sent, and when its first words came. To read the last ten minutes:
 
 ```bash
-/usr/bin/log show --last 10m --predicate 'subsystem == "dev.claudeskydive.app" AND eventMessage CONTAINS "first sound"'
+/usr/bin/log show --last 10m --predicate 'subsystem == "dev.claudeskydive.app" AND (eventMessage CONTAINS "first sound" OR category == "claude")'
 ```
 
 New in this version and tested only with a simulated Mac, not yet by hand in the real app: instant commands, Show mode,
@@ -223,7 +229,9 @@ stops reporting your input. Not tested yet: longer tasks, the browser sign-in wi
 
 Voice mode was rehearsed as above and then used once for about ten minutes with a real microphone and a signed-in account. In
 those 21 answers Claude's first sound came 3.2 seconds after the last word at the median, and between 1.6 and 8.6. That is
-slower than the 2 seconds it aims for. Not checked one by one in real use: other microphones and loudspeakers, changing them
+slower than the 2 seconds it aims for. The waits grew with the conversation, because every request sent all the pictures again.
+Since then each request sends only what is new. That is tested against a stand-in that follows the API's documented rules, not
+yet with a real account, so how much sooner Claude answers has not been measured. Not checked one by one in real use: other microphones and loudspeakers, changing them
 during a conversation, and every phrase in the table above. That was before instant commands and Show mode joined the same
 build; together they have only been rehearsed.
 

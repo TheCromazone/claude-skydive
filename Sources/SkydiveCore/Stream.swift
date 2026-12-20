@@ -138,12 +138,18 @@ public struct MessageAssembler: Sendable {
     public private(set) var stopReason: String?
     public private(set) var refusalCategory: String?
     public private(set) var usage = TokenUsage()
+    public private(set) var id: String?
+    /// The reply arrived to its very end.
+    public private(set) var isComplete = false
+    /// Another model answered, because a safety check stopped the chosen one.
+    public private(set) var isFromFallback = false
 
     public init() {}
 
     public mutating func apply(_ event: JSONValue) throws -> [Output] {
         switch event["type"]?.string {
         case "message_start":
+            id = event["message"]?["id"]?.string
             readUsage(event["message"]?["usage"])
         case "content_block_start":
             guard let i = event["index"]?.integer, let block = event["content_block"] else { return [] }
@@ -196,6 +202,8 @@ public struct MessageAssembler: Sendable {
             if let r = event["delta"]?["stop_reason"]?.string { stopReason = r }
             refusalCategory = event["delta"]?["stop_details"]?["category"]?.string ?? refusalCategory
             readUsage(event["usage"])
+            if event["usage"]?["iterations"]?.array?.contains(where: { $0["type"]?.string == "fallback_message" }) == true { isFromFallback = true }
+        case "message_stop": isComplete = true
         case "error":
             throw ModelError.api(status: 0, type: event["error"]?["type"]?.string ?? "error",
                                  message: event["error"]?["message"]?.string ?? "The Claude API reported an error.", retryAfter: nil)
@@ -227,10 +235,20 @@ public enum ModelError: Error, Sendable, Equatable {
     case notConnected
     case network(String)
     case api(status: Int, type: String, message: String, retryAfter: Double?)
+    /// The API can't go on from the conversation it kept. It says so before Claude starts.
+    case thread(_ code: String, _ message: String)
+
+    /// The connection broke, so the API may have taken the request and even answered it.
+    var mayHaveArrived: Bool {
+        switch self {
+        case .network, .api(0, _, _, _): return true
+        default: return false
+        }
+    }
 
     public var isRetryable: Bool {
         switch self {
-        case .notConnected: return false
+        case .notConnected, .thread: return false
         case .network: return true
         case .api(let status, let type, _, _):
             return status == 429 || status == 408 || status >= 500 || type == "overloaded_error"
@@ -246,7 +264,7 @@ public enum ModelError: Error, Sendable, Equatable {
             return "Your Claude Console account has no API credits left. Max and Ultra plans include some each month: claim them on claude.ai under Settings, Billing."
         case .api(429, _, _, _): return "You’ve hit your Claude API rate limit. Try again in a moment."
         case .api(_, "overloaded_error", _, _), .api(529, _, _, _): return "Claude is busy right now. Try again in a moment."
-        case .api(_, _, let m, _): return m
+        case .api(_, _, let m, _), .thread(_, let m): return m
         }
     }
 }

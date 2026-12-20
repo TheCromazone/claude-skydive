@@ -765,9 +765,10 @@ private func checkHistories(_ c: FakeClaude, _ location: SourceLocation = #_sour
     }
     @Test func aFailureDoesNotPoisonTheConversation() async {
         let bad = ModelError.api(status: 400, type: "invalid_request_error", message: "Nope", retryAfter: nil)
-        let claude = FakeClaude([[.fail(bad)], C.reply([C.text("Fine.")])])
+        // Once as usual, and once without asking the API to keep the conversation, in case that was the reason.
+        let claude = FakeClaude([[.fail(bad)], [.fail(bad)], C.reply([C.text("Fine.")])])
         let (f, e) = await fly(claude)
-        #expect(e.ending == .failed("Nope"))
+        #expect(e.ending == .failed("Nope") && claude.requests.count == 2 && claude.requests[1].body["thread"] == nil)
         await f.submit("Try again")
         await f.waitUntilIdle()
         #expect(e.ending == .finished("Fine."))

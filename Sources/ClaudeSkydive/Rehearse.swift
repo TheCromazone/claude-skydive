@@ -75,7 +75,7 @@ import SkydiveMac
                 let t = Task {
                     do {
                         try await Task.sleep(for: thinks)
-                        c.yield(["type": "message_start", "message": ["usage": ["input_tokens": 100, "output_tokens": 1]]])
+                        c.yield(["type": "message_start", "message": ["id": .string("msg\(turn)"), "usage": ["input_tokens": 100, "output_tokens": 1]]])
                         var calls = false
                         for (i, p) in parts.enumerated() {
                             func block(_ start: JSONValue, _ deltas: [JSONValue], gap: Duration) async throws {

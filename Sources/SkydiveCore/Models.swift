@@ -150,11 +150,23 @@ public enum Prompt {
     ]
 }
 
-public struct ModelRequest: Sendable {
+/// Whether Claude's API keeps the conversation between requests, so that each one only sends what is new.
+/// Without that, every picture so far is uploaded and read again before Claude can start to answer.
+/// https://platform.claude.com/docs/en/build-with-claude/message-threads
+public enum ThreadStep: Sendable, Equatable {
+    /// All of the conversation, and nothing is kept.
+    case none
+    /// All of it, to be kept for a few minutes.
+    case create
+    /// Only what came after this reply.
+    case resume(after: String)
+}
+
+public struct ModelRequest: Sendable, Equatable {
     public var body: JSONValue
     public var betas: [String]
 
-    public static func build(config: FlightConfig, messages: [JSONValue]) -> ModelRequest {
+    public static func build(config: FlightConfig, messages: [JSONValue], thread: ThreadStep = .none) -> ModelRequest {
         var betas: [String] = []
         var body: JSONValue = [
             "model": .string(config.model.rawValue),
@@ -176,6 +188,14 @@ public struct ModelRequest: Sendable {
             betas.append("thinking-display-updates-2026-08-18")
         }
         if config.fastMode, config.model.hasFastMode { body["speed"] = "fast" }
+        switch thread {
+        case .none: break
+        case .create: body["thread"] = ["type": "create"]
+        case .resume(let id):
+            body["thread"] = ["type": "continue", "previous_message_id": .string(id)]
+            (body["system"], body["tools"]) = (nil, nil)  // kept from the first request, and refused if sent again
+        }
+        if thread != .none { betas.append("message-threads-2026-08-12") }
         return ModelRequest(body: body, betas: betas)
     }
 }
@@ -254,6 +274,9 @@ public struct AnthropicClient: ModelClient {
                         var data = Data()
                         for try await b in bytes { data.append(b); if data.count > 64_000 { break } }
                         let e = (try? JSONValue.parse(data))?["error"]
+                        if let why = e?["details"]?["error_code"]?.string, why.hasPrefix("thread_") {
+                            throw ModelError.thread(why, e?["message"]?.string ?? why)
+                        }
                         throw ModelError.api(status: code, type: e?["type"]?.string ?? "http_\(code)",
                                              message: e?["message"]?.string ?? "Claude returned an error (\(code)).",
                                              retryAfter: http?.value(forHTTPHeaderField: "retry-after").flatMap(Double.init))

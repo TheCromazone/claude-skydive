@@ -1,4 +1,8 @@
 import Foundation
+import os
+
+/// Numbers only: never what is on screen, typed or said.
+private let log = Logger(subsystem: "dev.claudeskydive.app", category: "claude")
 
 public enum FlightEvent: Sendable, Equatable {
     case started(String)
@@ -59,6 +63,27 @@ public actor Flight {
     private var stopping = false
     private var total = TokenUsage()
 
+    /// What the API still has of this conversation: everything in `history` before `count`, up to and with its reply `id`.
+    private struct Held {
+        var id: String, count: Int
+        /// The rest of the request, which has to stay the same for as long as the API keeps the conversation.
+        var terms: ModelRequest
+        /// That reply answered a request with everything in it, sent because the API had lost the conversation.
+        var isReplay: Bool
+        var at = ContinuousClock.now
+        /// A request that went on from here was cut off, so the API may not let another one do the same.
+        var isLoose = false
+        /// The API keeps a conversation for about five minutes. A refusal before that has another reason.
+        var isRecent: Bool { ContinuousClock.now - at < .seconds(240) }
+    }
+    private var held: Held?
+    /// False once the API has shown that it can't keep this conversation.
+    private var canBeHeld = true
+    /// False once the API has refused to go on from before a reply that was cut off.
+    private var canRetake = true
+    /// The API lost the conversation sooner than it should have, and nothing has gone on from it since.
+    private var wasLost = false
+
     /// Pictures kept in one conversation before a new request starts a fresh one with a short recap.
     static let picturesPerConversation = 60
     static let steered = "Not executed: the person sent a new message. Read it before going on."
@@ -84,10 +109,10 @@ public actor Flight {
 
     public func reset() async {
         await stop()
-        history = []; pictures = 0; recap = []; aside = []; lastInstant = nil; pendingTypingNotice = nil; total = TokenUsage()
+        startFresh(); recap = []; aside = []; lastInstant = nil; pendingTypingNotice = nil; total = TokenUsage()
     }
 
-    private func startFresh() { history = []; pictures = 0 }
+    private func startFresh() { history = []; pictures = 0; held = nil; canBeHeld = true; wasLost = false }
 
     public func submit(_ text: String, _ how: Manner = .typed) async {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -246,6 +271,7 @@ public actor Flight {
 
             let content = turn.message.content
             if !content.isEmpty { history.append(["role": "assistant", "content": .array(content)]) }
+            noteHeld(after: turn.message, to: turn.sent)
             if stopping {
                 // Keep the history valid: every tool call needs an answer, even after a stop.
                 appendResults(turn.outcomes, snapshot: nil)
@@ -285,6 +311,7 @@ public actor Flight {
 
     private struct Turn: Sendable {
         var message: MessageAssembler
+        var sent: ThreadStep
         var outcomes: [ToolOutcome]
         var firstActionAt: ContinuousClock.Instant?
         var handsOn: Bool
@@ -298,11 +325,10 @@ public actor Flight {
         if isHolding { await runner.hold(true) }
         let (items, feed) = AsyncStream<BatchItem>.makeStream()
         let actions = Task { await runner.run(items) }
-        let request = ModelRequest.build(config: config, messages: history)
         emit(.status("Thinking"))
 
-        let message: MessageAssembler
-        do { message = try await readWithRetries(request, feed: feed) }
+        let message: MessageAssembler, sent: ThreadStep
+        do { (message, sent) = try await readWithRetries(feed: feed) }
         catch {
             await runner.halt("Not executed: the connection to Claude was lost.")
             feed.finish()
@@ -314,24 +340,71 @@ public actor Flight {
         let outcomes = await actions.value
         pendingTypingNotice = await runner.unreportedTyping(discardingResults: false)
         let handsOn = outcomes.contains { $0.personTookOver }
-        return Turn(message: message, outcomes: outcomes, firstActionAt: await runner.firstActionAt, handsOn: handsOn)
+        return Turn(message: message, sent: sent, outcomes: outcomes, firstActionAt: await runner.firstActionAt, handsOn: handsOn)
     }
 
-    private func readWithRetries(_ request: ModelRequest, feed: AsyncStream<BatchItem>.Continuation) async throws -> MessageAssembler {
-        var attempt = 0
+    /// What to send: only what is new if the API still has the rest, otherwise all of it.
+    private func nextRequest(held allowed: Bool) -> (ModelRequest, ThreadStep) {
+        guard allowed else { return (ModelRequest.build(config: config, messages: history), .none) }
+        if let held, held.count < history.count, held.terms == terms, canRetake || !held.isLoose {
+            let step = ThreadStep.resume(after: held.id)
+            return (ModelRequest.build(config: config, messages: Array(history[held.count...]), thread: step), step)
+        }
+        held = nil
+        return (ModelRequest.build(config: config, messages: history, thread: .create), .create)
+    }
+
+    private var terms: ModelRequest { ModelRequest.build(config: config, messages: [], thread: .create) }
+
+    /// Call once the reply is in `history`.
+    private func noteHeld(after reply: MessageAssembler, to sent: ThreadStep) {
+        guard reply.isComplete else { held?.isLoose = true; return }
+        guard sent != .none, let id = reply.id, !reply.content.isEmpty, reply.stopReason != "refusal", !reply.isFromFallback else { held = nil; return }
+        if sent != .create { wasLost = false }
+        held = Held(id: id, count: history.count, terms: terms, isReplay: wasLost)
+    }
+
+    /// Whether to send again, with more of the conversation, after the API turned down a request because of what it keeps or not.
+    /// It does that before Claude starts, so nothing is said or done twice.
+    private func canSendMore(after e: ModelError, to sent: ThreadStep, plain: inout Bool) -> Bool {
+        guard sent != .none else { return false }
+        switch e {
+        case .thread(let code, _):
+            log.notice("the API did not go on from the kept conversation: \(code, privacy: .public)")
+            if sent == .create || code == "thread_unsupported_request" { plain = true }
+            else if let held, held.isRecent {
+                // Twice in a row, with everything sent again in between: it can't keep this one.
+                if held.isLoose { canRetake = false } else if held.isReplay { plain = true } else { wasLost = true }
+            }
+            held = nil
+            return true
+        case .api(400, _, _, _):  // perhaps not about this at all, and then it comes back without it too
+            plain = true
+            held = nil
+            return true
+        default: return false
+        }
+    }
+
+    private func readWithRetries(feed: AsyncStream<BatchItem>.Continuation) async throws -> (MessageAssembler, ThreadStep) {
+        var attempt = 0, plain = !canBeHeld
         while true {
+            let (request, sent) = nextRequest(held: !plain)
+            let began = ContinuousClock.now, new = request.body["messages"]?.array?.count ?? 0, all = history.count
             let progress = Progress()
             self.progress = progress
             let client = self.client, emit = self.emit
             let task = Task { () throws -> MessageAssembler in
                 var message = MessageAssembler()
-                var spoke = false
+                var spoke = false, firstEvent: Double?, firstWords: Double?
                 do {
                     for try await event in client.stream(request) {
+                        if firstEvent == nil { firstEvent = (ContinuousClock.now - began).seconds }
                         for output in try message.apply(event) {
                             progress.begin()
                             switch output {
                             case .text(let t), .note(let t):
+                                if firstWords == nil { firstWords = (ContinuousClock.now - began).seconds }
                                 progress.unlessSilenced {
                                     if !spoke { emit(.newLine); spoke = true }
                                     emit(.say(t))
@@ -344,13 +417,27 @@ public actor Flight {
                         }
                     }
                 } catch is CancellationError {}  // keep the blocks that finished
+                let u = message.usage, f = { (s: Double?) in s.map { String(format: "%.2f s", $0) } ?? "none" }
+                log.notice("""
+                    \(sent == .none || sent == .create ? "all" : "only new", privacy: .public) messages sent, \(new) of \(all): \
+                    first event \(f(firstEvent), privacy: .public), first words \(f(firstWords), privacy: .public), \
+                    tokens \(u.input) new, \(u.cacheWrite) stored, \(u.cacheRead) from the cache
+                    """)
                 return message
             }
             reader = task
             // A message or stop that arrived between replies must cancel this one too.
             if stopping || !pendingText.isEmpty { task.cancel() }
-            do { return try await task.value }
-            catch let e as ModelError where e.isRetryable && !progress.hasBegun && attempt < 3 && !stopping {
+            do {
+                let message = try await task.value
+                if plain { canBeHeld = false }
+                return (message, sent)
+            }
+            catch let e as ModelError {
+                if e.mayHaveArrived { held?.isLoose = true }
+                guard !progress.hasBegun, !stopping else { throw e }
+                if canSendMore(after: e, to: sent, plain: &plain) { continue }
+                guard e.isRetryable, attempt < 3 else { throw e }
                 attempt += 1
                 var delay = min(0.6 * pow(2, Double(attempt - 1)), 6)
                 if case .api(_, _, _, let after?) = e { delay = min(max(delay, after), 30) }

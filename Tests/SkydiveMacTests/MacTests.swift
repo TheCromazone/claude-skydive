@@ -73,6 +73,14 @@ final class LocalHTTP: @unchecked Sendable {
             Issue.record("no error")
         } catch { #expect(error as? ModelError == .api(status: 429, type: "rate_limit_error", message: "Slow down", retryAfter: 7)) }
     }
+    @Test func tellsALostConversationFromOtherErrors() async {
+        let body = #"{"type":"error","error":{"type":"not_found_error","message":"Gone","details":{"error_code":"thread_not_found"}}}"#
+        let server = LocalHTTP([[("HTTP/1.1 404 Not Found\r\ncontent-length: \(body.utf8.count)\r\nconnection: close\r\n\r\n" + body, 0)]])
+        do {
+            for try await _ in AnthropicClient(endpoint: server.url, credential: { _ in .key("k") }).stream(ModelRequest(body: [:], betas: [])) {}
+            Issue.record("no error")
+        } catch { #expect(error as? ModelError == .thread("thread_not_found", "Gone")) }
+    }
     @Test func needsAKeyAndAConnection() async {
         func failure(_ c: AnthropicClient) async -> ModelError? {
             do { for try await _ in c.stream(ModelRequest(body: [:], betas: [])) {}; return nil } catch { return error as? ModelError }
