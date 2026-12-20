@@ -59,7 +59,13 @@ private final class FakeReader: SpeechReader, @unchecked Sendable {
 /// Five words a second, each louder at its start, as syllables are.
 private struct FakeVoice: SpeechMaker {
     func prepare() async throws {}
-    func make(_ text: String, rate: Double) async -> SpeechTrack.Clip? {
+    func speak(_ text: String, rate: Double) -> AsyncStream<SpeechTrack.Clip> {
+        AsyncStream { out in
+            if let c = make(text, rate: rate) { out.yield(c) }
+            out.finish()
+        }
+    }
+    private func make(_ text: String, rate: Double) -> SpeechTrack.Clip? {
         let words = text.split(separator: " "), each = Int(rate * 0.2)
         var marks: [SpeechTrack.Mark] = [], characters = 0
         for (i, w) in words.enumerated() {

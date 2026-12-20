@@ -478,6 +478,18 @@ private func checkHistories(_ c: FakeClaude, _ location: SourceLocation = #_sour
         await r.halt("Stopped.")
         #expect(await o[0].text == "Stopped." && ContinuousClock.now - began < .seconds(2))
     }
+    @Test func aWaitAfterAStepEndsWhenTheScreenHasComeToRest() async {
+        let mac = FakeMac(), began = ContinuousClock.now
+        mac.arrivesAfter = .milliseconds(150)
+        let o = await run(mac, [call("1", "left_click", ["coordinate": [1, 1]]), call("2", "wait", ["duration": 5])])
+        #expect(o.allSatisfy { !$0.isError } && o[1].text.contains("came to rest after 0.") && ContinuousClock.now - began < .seconds(2))
+    }
+    @Test func aWaitByItselfRunsInFull() async {
+        let mac = FakeMac(), began = ContinuousClock.now
+        mac.arrivesAfter = .zero
+        let o = await run(mac, [call("1", "wait", ["duration": 0.4])])
+        #expect(o[0].text == "OK" && ContinuousClock.now - began >= .milliseconds(400))
+    }
     @Test func neverAsksMacOSAboutABlockedApp() async {
         let mac = locked(after: 0)
         mac.info.bundleID = "com.apple.Passwords"
@@ -767,7 +779,9 @@ private func checkHistories(_ c: FakeClaude, _ location: SourceLocation = #_sour
         let bad = ModelError.api(status: 400, type: "invalid_request_error", message: "Nope", retryAfter: nil)
         // Once as usual, and once without asking the API to keep the conversation, in case that was the reason.
         let claude = FakeClaude([[.fail(bad)], [.fail(bad)], C.reply([C.text("Fine.")])])
-        let (f, e) = await fly(claude)
+        var config = FlightConfig()
+        config.keepsFrom = 0
+        let (f, e) = await fly(claude, config: config)
         #expect(e.ending == .failed("Nope") && claude.requests.count == 2 && claude.requests[1].body["thread"] == nil)
         await f.submit("Try again")
         await f.waitUntilIdle()

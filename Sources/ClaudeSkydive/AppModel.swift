@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import Observation
 import os
 import SkydiveCore
@@ -52,7 +53,7 @@ private let log = Logger(subsystem: "dev.claudeskydive.app", category: "app")
     private(set) var guests = 0
     private(set) var shortcutTaken = false
     enum Account { case none, key, console }
-    private(set) var account = KeyStore.exists() ? Account.key : .none
+    private(set) var account = KeyStore.claude.exists() ? Account.key : .none
     private(set) var isSigningIn = false
     var hasAccount: Bool { account != .none }
     var draft = ""
@@ -65,7 +66,14 @@ private let log = Logger(subsystem: "dev.claudeskydive.app", category: "app")
     @ObservationIgnored private var flight: Flight!
     @ObservationIgnored private var ears: Ears!
     @ObservationIgnored private let voice = Voice()
-    @ObservationIgnored private let speaker = AppleVoice()
+    @ObservationIgnored private let speaker = ClaudeVoice()
+    /// The voices in the person's ElevenLabs account.
+    private(set) var cloudVoices: [ElevenLabs.Voice] = []
+    private(set) var hasVoiceKey = false
+    /// Why the Mac's voice stepped in for the chosen one. Shown for a moment.
+    private(set) var voiceProblem: String?
+    @ObservationIgnored private var forgetProblem: Task<Void, Never>?
+    @ObservationIgnored private var sample: AVAudioPlayer?
     @ObservationIgnored private var line: VoiceLine?
     @ObservationIgnored private var lineNumber = 0
     @ObservationIgnored private var chunker = SpeechChunker()
@@ -122,18 +130,21 @@ private let log = Logger(subsystem: "dev.claudeskydive.app", category: "app")
         self.prefs = prefs
         self.stage = stage
         isLive = live
-        speaker.choose(voice: prefs.voiceID, pace: prefs.voicePace.rate)
         engine = Engine(overlay: overlay)
         let console = ConsoleSignIn()
         self.console = console
         shared.policy = prefs.policy
         flight = Flight(client: client ?? AnthropicClient { again in
             if let t = await console.token(fresh: again) { return .token(t) }
-            return KeyStore.load().map(Credential.key)
+            return KeyStore.claude.load().map(Credential.key)
         }, cockpit: stage?.mac ?? engine, config: prefs.flight, refusals: refusals) { [weak self] e in
             Task { @MainActor in self?.handle(e) }
         }
         ears = Ears { [weak self] e in Task { @MainActor in self?.handle(e) } }
+        speaker.onProblem = { [weak self] p in Task { @MainActor in self?.note(voiceProblem: p.message) } }
+        hasVoiceKey = live && KeyStore.elevenLabs.exists()
+        cloudVoices = prefs.cloudVoice.map { [$0] } ?? []
+        chooseVoice()
         engine.onApproval = { [weak self] r in await self?.ask(Question(text: r.question)) ?? false }
         engine.onAccess = { [weak self] app, stage in
             DispatchQueue.main.async { MainActor.assumeIsolated { self?.accessChanged(app.appName, stage) } }  // in order
@@ -188,7 +199,7 @@ private let log = Logger(subsystem: "dev.claudeskydive.app", category: "app")
         Task { await engine.update(options); await flight.update(config) }
         if prefs.shortcut != old.shortcut, let hotKey { shortcutTaken = !hotKey.set(prefs.shortcut) }
         if prefs.allowsMCP != old.allowsMCP { prefs.allowsMCP ? startServer() : server.stop() }
-        speaker.choose(voice: prefs.voiceID, pace: prefs.voicePace.rate)
+        chooseVoice()
     }
 
     private func startServer() {
@@ -205,7 +216,7 @@ private let log = Logger(subsystem: "dev.claudeskydive.app", category: "app")
     // MARK: Account
 
     func refreshAccount() {
-        account = KeyStore.exists() ? .key : .none
+        account = KeyStore.claude.exists() ? .key : .none
         let console = self.console
         Task { if await console.token() != nil { account = .console }; noteReadiness() }
     }
@@ -226,7 +237,7 @@ private let log = Logger(subsystem: "dev.claudeskydive.app", category: "app")
 
     func signOut() async -> Bool {
         guard await console.signOut() else { return false }
-        account = KeyStore.exists() ? .key : .none
+        account = KeyStore.claude.exists() ? .key : .none
         noteReadiness()
         return true
     }
@@ -580,8 +591,61 @@ private let log = Logger(subsystem: "dev.claudeskydive.app", category: "app")
         line?.tell(.mute(talkMuted))
     }
 
+    private func chooseVoice() {
+        speaker.mac.choose(voice: prefs.voiceID, pace: prefs.voicePace.rate)
+        guard isLive, prefs.voiceFrom == .elevenLabs, hasVoiceKey, let v = prefs.cloudVoice, let key = KeyStore.elevenLabs.load() else { return speaker.choose(nil) }
+        speaker.choose(.init(key: key, voice: v.id, pace: prefs.voicePace.cloud))
+    }
+
+    /// Returns what is wrong with the key, or nil once it is saved.
+    func addVoiceKey(_ key: String) async -> String? {
+        do { cloudVoices = try await ElevenLabs(key: key).voices() }
+        catch { return (error as? ElevenLabs.Problem)?.message ?? "Couldn’t check the key." }
+        guard let first = cloudVoices.first else { return "This ElevenLabs account has no voices yet. Add one there first." }
+        guard KeyStore.elevenLabs.save(key) else { return "Couldn’t save the key in your keychain." }
+        hasVoiceKey = true
+        if !cloudVoices.contains(where: { $0 == prefs.cloudVoice }) { prefs.cloudVoice = first }
+        chooseVoice()
+        return nil
+    }
+
+    func removeVoiceKey() {
+        KeyStore.elevenLabs.remove()
+        (hasVoiceKey, cloudVoices, prefs.cloudVoice) = (false, [], nil)
+        chooseVoice()
+    }
+
+    func loadVoices() async {
+        guard isLive, let key = KeyStore.elevenLabs.load() else { return }
+        do {
+            let all = try await ElevenLabs(key: key).voices()
+            guard hasVoiceKey, !all.isEmpty else { return }
+            cloudVoices = all
+            prefs.cloudVoice = all.first { $0.id == prefs.cloudVoice?.id } ?? all.first  // it may have a new name
+        } catch { note(voiceProblem: (error as? ElevenLabs.Problem)?.message ?? "Couldn’t load the voices.") }
+    }
+
+    private func note(voiceProblem p: String) {
+        voiceProblem = p
+        forgetProblem?.cancel()
+        forgetProblem = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(8))
+            if !Task.isCancelled { self?.voiceProblem = nil }
+        }
+    }
+
     /// Plays a sentence in the chosen voice, for the settings window.
-    func tryVoice() { voice.say("Hi, I’m Claude. Tell me what to do, and talk over me whenever you like.", voice: prefs.voiceID, pace: prefs.voicePace.rate) }
+    func tryVoice() {
+        let speaker = self.speaker
+        speaker.choose(nil)  // whatever went wrong before may be fixed by now
+        chooseVoice()
+        Task {
+            var sound: [Float] = []
+            for await c in speaker.speak("Hi, I’m Claude. Tell me what to do, and talk over me whenever you like.", rate: VoiceLine.voiceRate) { sound += c.samples }
+            sample = try? AVAudioPlayer(data: Sound.wav(sound, VoiceLine.voiceRate))
+            sample?.play()
+        }
+    }
 
     private func say(_ text: String) { if talk == .on, !text.isEmpty { line?.tell(.say(text)) } }
     private func sayRest() { if let rest = chunker.finish(), !awaitingStart, !hushed { say(rest) } }

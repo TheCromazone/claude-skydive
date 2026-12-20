@@ -105,14 +105,18 @@ public final class Engine: Cockpit, @unchecked Sendable {
 
     public func coolDown() async { await camera.stop() }
 
-    public func snapshot(settled: Bool) async throws -> Snapshot {
+    public func snapshot(settled: Bool) async throws -> Snapshot { try await snapshot(settled: settled, hurry: false) }
+
+    public func hasArrived(since start: ContinuousClock.Instant) async -> Bool { camera.hasArrived(since: start) }
+
+    public func snapshot(settled: Bool, hurry: Bool) async throws -> Snapshot {
         guard Permission.screen.isGranted else {
             throw ActionError.failed("Turn on Screen Recording for Claude Skydive in System Settings, then reopen the app.")
         }
         let watch = await watchMark()
         let (d, index, count) = try display(repick: !settled)
         try await camera.start(display: d, longEdge: current.longEdge, hiding: current.blockedApps)
-        let (jpeg, mapper) = try await camera.picture(settled: settled)
+        let (jpeg, mapper) = try await camera.picture(settled: settled, hurry: hurry)
         let front = NSWorkspace.shared.frontmostApplication
         let hidden = current.blockedApps.contains(front?.bundleIdentifier?.lowercased() ?? "")
         return Snapshot(jpeg: jpeg, mapper: mapper, appName: hidden ? "a blocked app" : front?.localizedName ?? "",

@@ -26,10 +26,28 @@ struct Motion {
         }
     }
 
-    /// The last change, leaving out what was already moving when the action started.
-    func lastReaction(since acted: Instant?) -> Instant? { reacting(since: acted).compactMap { last[$0] }.max() }
+    /// This many changing parts are a spinner, a cursor or a small animation: a twentieth of the picture.
+    var small: Int { columns * rows / 20 }
 
-    /// Where it is, in pixels.
+    /// Whether the picture is worth taking, `waited` after the action. What the action itself set going may never rest,
+    /// so after a moment only a large part that still changes is waited for, such as a page that is loading or scrolling.
+    func isSettled(since acted: Instant?, waited: Duration, at now: Instant) -> Bool {
+        if changing(since: acted, after: now - .milliseconds(110)) == 0 { return true }
+        return waited >= .milliseconds(300) && changing(since: acted, after: now - .milliseconds(200)) <= small
+    }
+
+    /// Whether what Claude waits for seems to have come: much of the picture changed, and next to nothing has for a while.
+    func hasArrived(since start: Instant, at now: Instant) -> Bool {
+        let calm = now - .milliseconds(700)
+        return calm > start && changing(since: start, after: start) > small && changing(since: start, after: calm) <= small
+    }
+
+    /// How many parts have changed after `t`, leaving out what was already moving when the action started.
+    private func changing(since acted: Instant?, after t: Instant) -> Int {
+        reacting(since: acted).count { last[$0].map { $0 > t } ?? false }
+    }
+
+    /// Where they are, in pixels.
     func area(since acted: Instant?, after t: Instant) -> CGRect {
         reacting(since: acted).filter { last[$0].map { $0 > t } ?? false }.reduce(CGRect.null) {
             $0.union(CGRect(x: $1 % columns * Self.side, y: $1 / columns * Self.side, width: Self.side, height: Self.side))

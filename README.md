@@ -155,9 +155,16 @@ talks and works.
 - **Use headphones if it keeps interrupting itself.** With the Mac's own speakers it relies on macOS echo cancelling. Where
   that isn't available, the panel says so and Claude listens only when it isn't talking.
 
-How this differs from ChatGPT's and Claude's own voice modes: Claude's API takes text and pictures, not sound. So this app
-turns your speech into text on your Mac, and makes Claude's voice on your Mac with the system voice chosen in Settings, Voice.
-Claude never hears your tone of voice, and an Enhanced or Premium system voice sounds far better than the basic one.
+### Claude's voice
+
+Claude's API takes text and pictures, not sound, and the voices of the Claude and ChatGPT apps aren't offered to other apps.
+So this app turns your speech into text on your Mac and has Claude's answer read out. Claude never hears your tone of voice.
+Choose who reads in Settings, Voice:
+
+- **This Mac** (the default): free, and nothing is sent anywhere. A Premium system voice sounds far better than the basic one.
+- **ElevenLabs**: close to a real person. It needs your own account there. Create a key with access to Text to Speech and
+  Voices, paste it in Settings, and pick one of your account's voices. The key is kept in your keychain. What Claude says
+  counts towards your plan. If ElevenLabs is slow, unreachable or out of characters, the Mac's voice carries on mid-sentence.
 
 ## Safety
 
@@ -181,13 +188,17 @@ While it works, pictures of your screen and your words go to Claude: straight to
 connected. Blocked apps are left out of the pictures. Nothing goes to the author of this project, and there is no tracking.
 The app's log on your Mac notes events such as "Esc twice", never what is on screen, typed or said.
 
-So that Claude can answer sooner, the app asks Anthropic's API to hold the conversation, pictures included, between requests.
-Then each request only has to send what is new. Anthropic says it holds this encrypted and in memory only, and deletes it
+In a long conversation, from very roughly twenty pictures on, the app asks Anthropic's API to hold it, pictures included, between
+requests. Then each request only has to send what is new. Anthropic says it holds this encrypted and in memory only, and deletes it
 within an hour of the last use: [data retention for message threads](https://platform.claude.com/docs/en/build-with-claude/message-threads#data-retention).
 That comes on top of how Anthropic treats any API request. Where an account can't use it, everything is sent each time, as before.
 
-Sound never leaves your Mac. In voice mode and dictation the microphone is turned into text on the Mac, and only that text is
-sent. Nothing you say is recorded or saved, and the microphone is off whenever voice mode and dictation are.
+The sound of your voice never leaves your Mac. In voice mode and dictation the microphone is turned into text on the Mac, and
+only that text is sent. Nothing you say is recorded or saved, and the microphone is off whenever voice mode and dictation are.
+
+If you choose ElevenLabs for Claude's voice, the words Claude says aloud are sent to ElevenLabs, and so is anything from your
+screen that it reads out or mentions. ElevenLabs keeps them in your account's history under its own privacy policy. Your words
+and the pictures are not sent there.
 
 ## How it compares with ChatGPT's Skydive
 
@@ -213,11 +224,15 @@ recording of every scene to the folder.
 
 In real use, voice mode writes one line to the system log each time Claude starts to answer: how long you waited for its first
 sound, in seconds, and nothing of what was said. Every reply from Claude adds another: whether all messages or only the new
-ones were sent, and when its first words came. To read the last ten minutes:
+ones were sent, and when its first words came. Each step adds its kind and how long it took. To read the last ten minutes:
 
 ```bash
 /usr/bin/log show --last 10m --predicate 'subsystem == "dev.claudeskydive.app" AND (eventMessage CONTAINS "first sound" OR category == "claude")'
 ```
+
+`ClaudeSkydive --time-claude <folder> --pay` measures how long Claude takes to start answering in three ways: sending
+everything, letting the API hold the conversation, and with Sonnet. It costs about $1 on the signed-in account, sends drawn
+pictures and not your screen, and does nothing without `--pay`.
 
 New in this version and tested only with a simulated Mac, not yet by hand in the real app: instant commands, Show mode,
 `--doctor` and its readiness file. `scripts/local-identity.sh` was tried in a keychain made for the test, where two
@@ -230,8 +245,15 @@ stops reporting your input. Not tested yet: longer tasks, the browser sign-in wi
 Voice mode was rehearsed as above and then used once for about ten minutes with a real microphone and a signed-in account. In
 those 21 answers Claude's first sound came 3.2 seconds after the last word at the median, and between 1.6 and 8.6. That is
 slower than the 2 seconds it aims for. The waits grew with the conversation, because every request sent all the pictures again.
-Since then each request sends only what is new. That is tested against a stand-in that follows the API's documented rules, not
-yet with a real account, so how much sooner Claude answers has not been measured. Not checked one by one in real use: other microphones and loudspeakers, changing them
+
+A second, shorter try let the API hold the conversation from the start. The requests became small, but Claude took about 2
+seconds to begin each answer, where requests of that size had taken about 0.8 before. Whether that comes from holding the
+conversation or from a slow evening isn't known; `--time-claude` is there to find out. Until then only long conversations are held.
+In the same try the app waited the full 0.9 seconds for the screen to settle after every step, mostly for something small that
+kept moving, and steps seemed to include fixed two-second waits. Both are shortened now, which has been tested in simulation only.
+So has the ElevenLabs voice: against a stand-in that follows its documentation, never with a real account.
+
+Not checked one by one in real use: other microphones and loudspeakers, changing them
 during a conversation, and every phrase in the table above. That was before instant commands and Show mode joined the same
 build; together they have only been rehearsed.
 

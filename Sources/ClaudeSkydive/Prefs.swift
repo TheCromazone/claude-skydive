@@ -4,17 +4,21 @@ import Security
 import SkydiveCore
 import SkydiveMac
 
-/// The Claude API key lives in the login keychain and nowhere else.
-enum KeyStore {
-    private static let base: [String: Any] = [
-        kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: "dev.claudeskydive.app",
-        kSecAttrAccount as String: "claude-api-key",
-    ]
-    private static let lock = NSLock()
-    nonisolated(unsafe) private static var cached: String?
+/// Keys live in the login keychain and nowhere else.
+final class KeyStore: @unchecked Sendable {
+    static let claude = KeyStore("claude-api-key", "Claude Skydive API key")
+    static let elevenLabs = KeyStore("elevenlabs-api-key", "Claude Skydive ElevenLabs key")
 
-    static func load() -> String? {
+    private let account: String, label: String
+    private let lock = NSLock()
+    private var cached: String?
+    private init(_ account: String, _ label: String) { self.account = account; self.label = label }
+
+    private var base: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: "dev.claudeskydive.app", kSecAttrAccount as String: account]
+    }
+
+    func load() -> String? {
         if let k = lock.withLock({ cached }) { return k }
         var q = base
         q[kSecReturnData as String] = true
@@ -25,20 +29,20 @@ enum KeyStore {
         return k
     }
 
-    static func exists() -> Bool { SecItemCopyMatching(base as CFDictionary, nil) == errSecSuccess }
+    func exists() -> Bool { SecItemCopyMatching(base as CFDictionary, nil) == errSecSuccess }
 
-    @discardableResult static func save(_ key: String) -> Bool {
+    @discardableResult func save(_ key: String) -> Bool {
         remove()
         var q = base
         q[kSecValueData as String] = Data(key.utf8)
-        q[kSecAttrLabel as String] = "Claude Skydive API key"
+        q[kSecAttrLabel as String] = label
         q[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
         guard SecItemAdd(q as CFDictionary, nil) == errSecSuccess else { return false }
         lock.withLock { cached = key }
         return true
     }
 
-    static func remove() {
+    func remove() {
         SecItemDelete(base as CFDictionary)
         lock.withLock { cached = nil }
     }
@@ -71,6 +75,15 @@ enum VoicePace: String, CaseIterable, Identifiable, Codable {
     var name: String { rawValue.capitalized }
     /// On the synthesiser's scale, where 0.5 is its usual speed.
     var rate: Float { self == .slower ? 0.44 : self == .faster ? 0.55 : 0.5 }
+    /// On ElevenLabs' scale, where 1 is the voice's usual speed.
+    var cloud: Double { self == .slower ? 0.9 : self == .faster ? 1.12 : 1 }
+}
+
+/// Who makes Claude's voice in voice mode.
+enum VoiceSource: String, CaseIterable, Identifiable, Codable {
+    case mac, elevenLabs
+    var id: String { rawValue }
+    var name: String { self == .mac ? "This Mac" : "ElevenLabs" }
 }
 
 /// Everything the person can change, saved as one small record.
@@ -87,6 +100,9 @@ struct Prefs: Codable, Equatable {
     /// nil: the best voice installed for their language.
     var voiceID: String?
     var voicePace = VoicePace.normal
+    var voiceFrom = VoiceSource.mac
+    /// The voice chosen at ElevenLabs.
+    var cloudVoice: ElevenLabs.Voice?
     var talksOnOpen = false
     var shortcut = Shortcut.controlOptionSpace
     var allowsMCP = false
@@ -104,7 +120,8 @@ struct Prefs: Codable, Equatable {
         model = get(.model, .opus); effort = get(.effort, .low); fastMode = get(.fastMode, false); speed = get(.speed, .balanced)
         asksFirst = get(.asksFirst, true); extraBlockedApps = get(.extraBlockedApps, [:]); instructions = get(.instructions, "")
         speaksReplies = get(.speaksReplies, false); listensOnOpen = get(.listensOnOpen, false); shortcut = get(.shortcut, .controlOptionSpace)
-        voiceID = get(.voiceID, nil); voicePace = get(.voicePace, .normal); talksOnOpen = get(.talksOnOpen, false)
+        voiceID = get(.voiceID, nil); voicePace = get(.voicePace, .normal); voiceFrom = get(.voiceFrom, .mac); cloudVoice = get(.cloudVoice, nil)
+        talksOnOpen = get(.talksOnOpen, false)
         allowsMCP = get(.allowsMCP, false); sharpPictures = get(.sharpPictures, false); finishedSetup = get(.finishedSetup, false)
         showOnly = get(.showOnly, false); instantCommands = get(.instantCommands, true)
     }

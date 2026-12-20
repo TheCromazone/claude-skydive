@@ -42,7 +42,7 @@ struct AccountView: View {
                 HStack {
                     Label("API key saved in your keychain", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
                     Spacer()
-                    Button("Remove") { KeyStore.remove(); model.refreshAccount() }
+                    Button("Remove") { KeyStore.claude.remove(); model.refreshAccount() }
                 }
             case .none: choices
             }
@@ -118,8 +118,54 @@ struct KeyField: View {
         message = ""
         Task {
             if let problem = await KeyCheck.run(k) { message = problem }
-            else if KeyStore.save(k) { key = ""; model.refreshAccount() }
+            else if KeyStore.claude.save(k) { key = ""; model.refreshAccount() }
             else { message = "Couldn’t save the key in your keychain." }
+            checking = false
+        }
+    }
+}
+
+/// The person's own ElevenLabs key, and which of that account's voices Claude has.
+struct CloudVoice: View {
+    @Bindable var model: AppModel
+    @State private var key = ""
+    @State private var message = ""
+    @State private var checking = false
+
+    var body: some View {
+        if model.hasVoiceKey {
+            Picker("Claude’s voice", selection: $model.prefs.cloudVoice) {
+                ForEach(model.cloudVoices) { Text($0.name).tag(ElevenLabs.Voice?.some($0)) }
+            }
+            .task { await model.loadVoices() }
+            LabeledContent { Button("Remove") { model.removeVoiceKey() } } label: {
+                Label("ElevenLabs key saved in your keychain", systemImage: "checkmark.circle.fill").foregroundStyle(.green)
+            }
+        } else {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack {
+                    SecureField("ElevenLabs key", text: $key, prompt: Text("ElevenLabs API key")).labelsHidden().textFieldStyle(.roundedBorder).onSubmit(save)
+                    Button(checking ? "Checking…" : "Save", action: save).disabled(key.isEmpty || checking)
+                }
+                if !message.isEmpty { Text(message).font(.callout).foregroundStyle(.red) }
+                HStack(spacing: 4) {
+                    Text("It needs access to Text to Speech and Voices.").foregroundStyle(.secondary)
+                    Link("Get a key", destination: URL(string: "https://elevenlabs.io/app/settings/api-keys")!)
+                }
+                .font(.callout)
+            }
+        }
+        Text("What Claude says aloud is sent to ElevenLabs, kept in your history there, and counted towards your plan.")
+            .font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func save() {
+        let k = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !k.isEmpty, !checking else { return }
+        (checking, message) = (true, "")
+        Task {
+            message = await model.addVoiceKey(k) ?? ""
+            if message.isEmpty { key = "" }
             checking = false
         }
     }
@@ -229,19 +275,24 @@ struct SettingsView: View {
                 Toggle("Read replies aloud", isOn: $model.prefs.speaksReplies)
             } header: { Text("Dictation") } footer: { Text("The microphone button. Each sentence you say is sent as a request. Say “stop” to stop.") }
             Section {
-                Picker("Claude’s voice", selection: $model.prefs.voiceID) {
-                    Text("Best available").tag(String?.none)
-                    ForEach(AppleVoice.choices()) { v in
-                        Text(v.name + (v.quality == 3 ? " · Premium" : v.quality == 2 ? " · Enhanced" : "")).tag(String?.some(v.id))
+                Picker("Voice made by", selection: $model.prefs.voiceFrom) { ForEach(VoiceSource.allCases) { Text($0.name).tag($0) } }
+                if model.prefs.voiceFrom == .elevenLabs { CloudVoice(model: model) } else {
+                    Picker("Claude’s voice", selection: $model.prefs.voiceID) {
+                        Text("Best available").tag(String?.none)
+                        ForEach(AppleVoice.choices()) { v in
+                            Text(v.name + (v.quality == 3 ? " · Premium" : v.quality == 2 ? " · Enhanced" : "")).tag(String?.some(v.id))
+                        }
                     }
                 }
                 Picker("Speaking speed", selection: $model.prefs.voicePace) { ForEach(VoicePace.allCases) { Text($0.name).tag($0) } }
-                LabeledContent("") { Button("Hear It") { model.tryVoice() } }
+                LabeledContent(model.voiceProblem ?? "") { Button("Hear It") { model.tryVoice() } }
                 Toggle("Start voice mode when I open it", isOn: $model.prefs.talksOnOpen)
             } header: { Text("Voice mode") } footer: {
                 Text("The waveform button, or ⌘T. Claude listens and talks at the same time: talk over it to change the plan, and say “stop”, “hold on”, “be quiet” or “goodbye”. "
-                    + "Your voice is turned into text on this Mac, and Claude’s voice is made on this Mac. Only the text is sent to Claude. "
-                    + "For a more natural voice, search for “System Voice” in System Settings, choose Manage Voices, and download an Enhanced or Premium one.")
+                    + "Your voice is turned into text on this Mac. Only the text is sent to Claude. "
+                    + (model.prefs.voiceFrom == .elevenLabs
+                        ? "If ElevenLabs doesn’t answer, the Mac’s own voice takes over."
+                        : "Claude’s voice is made on this Mac. For a more natural one, choose ElevenLabs above, or search for “System Voice” in System Settings, choose Manage Voices, and download a Premium one."))
             }
         }
         .formStyle(.grouped)

@@ -91,7 +91,9 @@ private final class KeepingClaude: ModelClient, @unchecked Sendable {
 @Suite struct KeptConversations {
     private func start(_ claude: KeepingClaude, _ mac: FakeMac = FakeMac()) -> (Flight, Events) {
         let e = Events()
-        return (Flight(client: claude, cockpit: mac) { e.add($0) }, e)
+        var c = FlightConfig()
+        c.keepsFrom = 0
+        return (Flight(client: claude, cockpit: mac, config: c) { e.add($0) }, e)
     }
     private func say(_ f: Flight, _ text: String) async { await f.submit(text); await f.waitUntilIdle() }
     private func click(_ id: String, _ x: Int = 1) -> C.Block { C.computer(id, "left_click", ["coordinate": [.int(x), 1]]) }
@@ -111,6 +113,21 @@ private final class KeepingClaude: ModelClient, @unchecked Sendable {
         #expect(claude.broken == [] && e.ending == .finished("Again."))
         // Claude still saw all of it, exactly as the app remembers it.
         #expect(await claude.seen.last == Array(f.messages.dropLast()))
+    }
+    @Test func onlyALongConversationIsKept() async {
+        let claude = KeepingClaude((0..<4).map { C.reply([click("\($0)")]) } + [C.reply([C.text("Ok.")])])
+        let mac = FakeMac(), e = Events()
+        var c = FlightConfig()
+        c.keepsFrom = 20  // the stand-in pictures are 5 bytes, which is 6 in a request
+        let f = Flight(client: claude, cockpit: mac, config: c) { e.add($0) }
+        await say(f, "Do it")
+        #expect(claude.steps == ["none", "none", "none", "create", "continue"] && claude.sizes == [1, 3, 5, 7, 1])
+        #expect(claude.broken == [] && e.ending == .finished("Ok."))
+        #expect(await claude.seen.last == Array(f.messages.dropLast()))
+        // A new conversation starts small again.
+        await f.reset()
+        await say(f, "And this")
+        #expect(claude.steps.last == "none")
     }
     @Test func aCutInGoesOnFromTheReplyBeforeIt() async {
         let claude = KeepingClaude([C.reply([click("a")]), endless("b", 2), C.reply([C.text("Left then.")]), C.reply([C.text("Yes.")])])

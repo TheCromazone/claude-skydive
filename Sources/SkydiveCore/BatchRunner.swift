@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 public enum BatchItem: Sendable {
     case typing(id: String, String)
@@ -126,6 +127,7 @@ public actor BatchRunner {
     }
 
     private func mark() { if firstActionAt == nil { firstActionAt = .now } }
+    private var hasActed: Bool { firstActionAt != nil }
 
     /// The picture excludes our panel. Only move it for an explicit click, before review, never at the final hit test.
     private func target(of action: ComputerAction, continuing first: TargetInfo?) async throws -> (target: TargetInfo, movedPanel: Bool) {
@@ -207,12 +209,18 @@ public actor BatchRunner {
         throw ActionError.interrupted(Self.passwordWasOpen)
     }
 
-    private func pause(_ seconds: Double) async throws {
-        let end = ContinuousClock.now + .seconds(seconds)
+    /// Claude asks for a fixed time because it can't see the screen while it waits. After a step in the same reply,
+    /// the wait ends once the screen has changed and come to rest. A wait by itself is for something slower, and runs in full.
+    private func pause(_ seconds: Double) async throws -> String {
+        let start = ContinuousClock.now, end = start + .seconds(seconds), mayEndEarly = hasActed
         while ContinuousClock.now < end {
             if let haltReason { throw ActionError.interrupted(haltReason) }
-            try await Task.sleep(for: min(.milliseconds(100), end - ContinuousClock.now))
+            if mayEndEarly, await cockpit.hasArrived(since: start) {
+                return String(format: "OK, the screen changed and came to rest after %.1f seconds.", (ContinuousClock.now - start).seconds)
+            }
+            try await Task.sleep(for: min(.milliseconds(50), max(.zero, end - ContinuousClock.now)))
         }
+        return "OK"
     }
 
     private func typingNotice(_ id: String, full: String? = nil) -> String {
@@ -259,10 +267,13 @@ public actor BatchRunner {
             outcomes.append(failure(call, haltReason))
             return
         }
+        let began = ContinuousClock.now
         do {
             let (text, image) = try await execute(call)
+            log.notice("step \(call.name, privacy: .public) took \((ContinuousClock.now - began).seconds, format: .fixed(precision: 2)) s")
             outcomes.append(ToolOutcome(call: call, text: text, isError: false, image: image))
         } catch {
+            log.notice("step failed after \((ContinuousClock.now - began).seconds, format: .fixed(precision: 2)) s")
             let e = error as? ActionError
             let message = e?.message ?? (error is CancellationError ? "Stopped." : error.localizedDescription)
             outcomes.append(failure(call, message, because: e))
@@ -291,8 +302,7 @@ public actor BatchRunner {
             case .zoom(let x0, let y0, let x1, let y1):
                 return ("OK", try await cockpit.zoom(Rect(x0, y0, x1 - x0, y1 - y0), on: snapshot))
             case .wait(let seconds):
-                try await pause(seconds)
-                return ("OK", nil)
+                return (try await pause(seconds), nil)
             default: return (try await cockpit.perform(action, on: snapshot), nil)
             }
         }

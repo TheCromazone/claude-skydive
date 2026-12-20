@@ -500,6 +500,22 @@ private func feed(_ t: inout TurnTaker, _ level: Float, _ seconds: Double, over 
         #expect(said.hasSuffix("The person says, out loud: Where am I?"))
     }
 
+    @Test func someoneWhoCutsInIsAnsweredFirstAndSoon() async throws {
+        for how in [Manner.spoken(), .typed] {
+            let claude = C([C.reply([C.computer("a", "left_click", ["coordinate": [1, 1]]), C.computer("b", "wait", ["duration": 20])]), C.reply([C.text("Okay.")])])
+            let mac = FakeMac(), f = Flight(client: claude, cockpit: mac) { _ in }
+            Task { await f.submit("Click it", how) }
+            while !mac.log.contains("leftx1@1,1") { try await Task.sleep(for: .milliseconds(5)) }
+            await f.submit("Use Reminders", how)
+            await f.waitUntilIdle()
+            try #require(claude.requests.count == 2)
+            let said = (claude.requests[1].body["messages"]?.array?.last?["content"]?.array ?? []).compactMap { $0["text"]?.string }
+            #expect((said.last == Manner.answerFirst) == (how != .typed) && mac.log.contains("hurry"))
+            let first = String(decoding: try claude.requests[0].body["messages"]!.encoded(), as: UTF8.self)
+            #expect(!first.contains(Manner.answerFirst))
+        }
+    }
+
     @Test func openingWhatTheMacDoesNotKnowKeepsHowItWasSaid() async throws {
         let claude = C([C.reply([C.text("I opened it.")])]), mac = FakeMac()
         mac.failOn = "open:Flurble"

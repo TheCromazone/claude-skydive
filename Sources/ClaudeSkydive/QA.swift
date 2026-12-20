@@ -4,13 +4,14 @@ import SkydiveCore
 import SkydiveMac
 import SwiftUI
 
-/// Command line helpers for setting up, building and testing. None of them touch other apps or the network.
+/// Command line helpers for setting up, building and testing. None of them touch other apps, and only the last one uses the network.
 ///   --doctor [--json]      say whether the app is ready to work, and what to fix if not; exits 0 when it is
 ///   --print-config         print the lines that connect Claude Code and Claude Desktop
 ///   --icon <folder>        write the icon files
 ///   --pictures <folder>    photograph the app's own windows in each state
 ///   --hear <audio file>    run a recording through speech recognition and print what was heard
 ///   --converse <folder>    rehearse voice mode against its checklist, with a stand-in room, Mac and Claude
+///   --time-claude <folder> --pay   measure how long Claude takes to answer; costs about $1
 enum QA {
     @MainActor static func run(_ args: [String]) -> Bool {
         switch args.dropFirst().first {
@@ -20,6 +21,9 @@ enum QA {
                 + "Claude Desktop: add this to claude_desktop_config.json, then reopen it\n\(SettingsView.desktopConfig)\n\n"
                 + "Then turn on “Let Claude Desktop and Claude Code connect” in Claude Skydive’s Settings, Connect.")
             exit(0)
+        case "--time-claude" where args.count >= 3:
+            start { await TimeClaude.run(URL(fileURLWithPath: args[2]), pay: args.contains("--pay")) }
+            return true
         default: break
         }
         guard args.count == 3 else { return false }
@@ -138,6 +142,10 @@ enum QA {
             let w = window(SettingsView(model: m, tab: tab)); w.title = "Claude Skydive Settings"
             await shoot("settings-\(tab)", w); w.close()
         }
+        m.prefs.voiceFrom = .elevenLabs
+        let cloud = window(SettingsView(model: m, tab: 2)); cloud.title = "Claude Skydive Settings"
+        await shoot("settings-2-elevenlabs", cloud); cloud.close()
+        m.prefs.voiceFrom = .mac
         m.pose(phase: .idle, account: .none)
         let s = window(SetupView(model: m, fixed: [.accessibility: true, .screen: false])); s.title = "Set Up"
         await shoot("setup", s); s.close()

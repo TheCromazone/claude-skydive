@@ -35,6 +35,10 @@ public struct ApprovalRequest: Sendable, Equatable {
 public protocol Cockpit: AnyObject, Sendable {
     /// `settled` waits briefly for the screen to stop changing first.
     func snapshot(settled: Bool) async throws -> Snapshot
+    /// With `hurry` it waits less: the person has just said something and is waiting for an answer.
+    func snapshot(settled: Bool, hurry: Bool) async throws -> Snapshot
+    /// Whether the screen has changed and come to rest since `start`, so a wait can end early.
+    func hasArrived(since start: ContinuousClock.Instant) async -> Bool
     func zoom(_ region: Rect, on snapshot: Snapshot) async throws -> Data
     func target(of action: ComputerAction, on snapshot: Snapshot) async -> TargetInfo
     /// If the submitted, empty panel still has the keyboard, let it yield before checking focus.
@@ -76,6 +80,8 @@ public protocol Cockpit: AnyObject, Sendable {
 public enum AccessAnswer: Sendable { case waiting, allowed, declined }
 
 public extension Cockpit {
+    func snapshot(settled: Bool, hurry: Bool) async throws -> Snapshot { try await snapshot(settled: settled) }
+    func hasArrived(since start: ContinuousClock.Instant) async -> Bool { false }
     func preparePanel(clearOf p: Point, on snapshot: Snapshot) async -> Bool { false }
     func movePanel(clearOf p: Point, on snapshot: Snapshot) async -> Bool { false }
     func focusedFrontTarget() async -> TargetInfo { await frontTarget() }

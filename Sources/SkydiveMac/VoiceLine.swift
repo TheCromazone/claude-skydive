@@ -21,8 +21,8 @@ public protocol SpeechReader: Sendable {
 /// Turns text into Claude's voice.
 public protocol SpeechMaker: Sendable {
     func prepare() async throws
-    /// Returns nil when there is nothing to say. `rate` is the track's.
-    func make(_ text: String, rate: Double) async -> SpeechTrack.Clip?
+    /// The sound, whole or in pieces as it is made. Nothing when there is nothing to say. `rate` is the track's.
+    func speak(_ text: String, rate: Double) -> AsyncStream<SpeechTrack.Clip>
 }
 
 /// A microphone and a loudspeaker that work at the same time.
@@ -248,12 +248,13 @@ public actor VoiceLine {
             }
             let line = toSay.removeFirst()
             noteBeingSaid = line.note
-            let clip = await maker.make(line.text, rate: track.rate)
-            guard id == talk, isOpen else { return }  // cut off meanwhile
-            guard let clip else { continue }
-            track.add(clip)
-            if taker.isTalking { track.duck(true) }
-            if !isTalking, !isHolding { (isTalking, talkingSince) = (true, time); emit(.talking(true)); logWait() }
+            for await clip in maker.speak(line.text, rate: track.rate) {
+                guard id == talk, isOpen else { return }  // cut off meanwhile
+                track.add(clip)
+                if taker.isTalking { track.duck(true) }
+                if !isTalking, !isHolding { (isTalking, talkingSince) = (true, time); emit(.talking(true)); logWait() }
+            }
+            guard id == talk, isOpen else { return }
         }
         if id == talk { making = nil; wentQuiet() }
     }

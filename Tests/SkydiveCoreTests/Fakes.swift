@@ -68,6 +68,13 @@ final class FakeMac: Cockpit, @unchecked Sendable {
     var onZoom: (@Sendable () async -> Void)?
     var onApprove: (@Sendable () async -> Void)?
 
+    /// The screen has changed and come to rest this long after the start of a wait. nil: never.
+    var arrivesAfter: Duration?
+    func hasArrived(since start: ContinuousClock.Instant) async -> Bool { arrivesAfter.map { ContinuousClock.now - start >= $0 } ?? false }
+    func snapshot(settled: Bool, hurry: Bool) async throws -> Snapshot {
+        if hurry { note("hurry") }
+        return try await snapshot(settled: settled)
+    }
     func snapshot(settled: Bool) async throws -> Snapshot {
         let n = lock.withLock { () -> Int in pictures += 1; return pictures }
         note("look\(settled ? " settled" : "")")

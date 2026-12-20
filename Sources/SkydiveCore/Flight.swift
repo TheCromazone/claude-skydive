@@ -1,8 +1,8 @@
 import Foundation
 import os
 
-/// Numbers only: never what is on screen, typed or said.
-private let log = Logger(subsystem: "dev.claudeskydive.app", category: "claude")
+/// Numbers and the kinds of steps only: never what is on screen, typed or said.
+let log = Logger(subsystem: "dev.claudeskydive.app", category: "claude")
 
 public enum FlightEvent: Sendable, Equatable {
     case started(String)
@@ -34,6 +34,9 @@ public enum Manner: Sendable, Equatable {
                 + (heard.isEmpty ? "nothing yet" : "up to “…\(heard.suffix(160))”") + ". They say, out loud: " + text
         }
     }
+
+    /// The instructions say this too, but in the middle of a task Claude tends to go on working in silence.
+    static let answerFirst = "They are waiting to hear you: say a few words back before your next action."
 }
 
 /// A running conversation with Claude about this Mac.
@@ -49,6 +52,8 @@ public actor Flight {
 
     private var history: [JSONValue] = []
     private var pictures = 0
+    /// About how many bytes the pictures in `history` take up in a request.
+    private var weight = 0
     private var recap: [String] = []
     private var pendingText: [(text: String, how: Manner)] = []
     private var pendingTypingNotice: String?
@@ -86,6 +91,9 @@ public actor Flight {
 
     /// Pictures kept in one conversation before a new request starts a fresh one with a short recap.
     static let picturesPerConversation = 60
+    /// Letting the API keep the conversation saves uploading it again, but in live tries on 2026-12-19 its replies then took
+    /// about 2 seconds to start, against 0.7 and another 0.17 for each megabyte without. So it only helps a long conversation.
+    static let heavy = 6_000_000
     static let steered = "Not executed: the person sent a new message. Read it before going on."
 
     public init(client: any ModelClient, cockpit: any Cockpit, config: FlightConfig = FlightConfig(),
@@ -112,7 +120,7 @@ public actor Flight {
         startFresh(); recap = []; aside = []; lastInstant = nil; pendingTypingNotice = nil; total = TokenUsage()
     }
 
-    private func startFresh() { history = []; pictures = 0; held = nil; canBeHeld = true; wasLost = false }
+    private func startFresh() { history = []; pictures = 0; weight = 0; held = nil; canBeHeld = true; wasLost = false }
 
     public func submit(_ text: String, _ how: Manner = .typed) async {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -298,7 +306,9 @@ public actor Flight {
             await cockpit.waitForHandsOff()
             do {
                 if stopping { throw CancellationError() }
-                snapshot = try await cockpit.snapshot(settled: true)
+                let began = ContinuousClock.now
+                snapshot = try await cockpit.snapshot(settled: true, hurry: !pendingText.isEmpty)
+                log.notice("picture taken after \((ContinuousClock.now - began).seconds, format: .fixed(precision: 2)) s")
             } catch {
                 // The assistant's tool calls are already in history. Keep their actual results even without a new picture.
                 appendResults(turn.outcomes, snapshot: nil)
@@ -345,7 +355,7 @@ public actor Flight {
 
     /// What to send: only what is new if the API still has the rest, otherwise all of it.
     private func nextRequest(held allowed: Bool) -> (ModelRequest, ThreadStep) {
-        guard allowed else { return (ModelRequest.build(config: config, messages: history), .none) }
+        guard allowed, held != nil || weight >= config.keepsFrom else { return (ModelRequest.build(config: config, messages: history), .none) }
         if let held, held.count < history.count, held.terms == terms, canRetake || !held.isLoose {
             let step = ThreadStep.resume(after: held.id)
             return (ModelRequest.build(config: config, messages: Array(history[held.count...]), thread: step), step)
@@ -458,7 +468,7 @@ public actor Flight {
         aside = []
         content.append(["type": "text", "text": .string(text)])
         content += takePendingText(withPicture: true)
-        pictures += 1
+        count(snapshot.jpeg)
         history.append(["role": "user", "content": .array(content)])
     }
 
@@ -467,7 +477,7 @@ public actor Flight {
         var content: [JSONValue] = []
         for (i, o) in outcomes.enumerated() {
             var parts: [JSONValue] = [["type": "text", "text": .string(o.text)]]
-            if let image = o.image { parts.append(Self.image(image)); pictures += 1 }
+            if let image = o.image { parts.append(Self.image(image)); count(image) }
             // A failed result may only hold text, so its picture goes after the results instead.
             if i == outcomes.count - 1, !o.isError, let snapshot { parts += view(of: snapshot) }
             var result: JSONValue = ["type": "tool_result", "tool_use_id": .string(o.call.id), "content": .array(parts)]
@@ -476,12 +486,16 @@ public actor Flight {
             content.append(result)
         }
         if outcomes.last?.isError == true, let snapshot { content += view(of: snapshot) }
+        let isSpoken = pendingText.contains { if case .spoken = $0.how { true } else { false } }
         content += takePendingText(withPicture: snapshot != nil)
+        if isSpoken { content.append(["type": "text", "text": .string(Manner.answerFirst)]) }
         history.append(["role": "user", "content": .array(content)])
     }
 
+    private func count(_ jpeg: Data) { pictures += 1; weight += jpeg.count * 4 / 3 }
+
     private func view(of snapshot: Snapshot) -> [JSONValue] {
-        pictures += 1
+        count(snapshot.jpeg)
         return [["type": "text", "text": .string("Now: " + snapshot.caption)], Self.image(snapshot.jpeg)]
     }
 
@@ -499,7 +513,7 @@ public actor Flight {
 
     private func remember(_ words: String) { if !words.isEmpty { recap.append("you: " + words.prefix(200)) } }
 
-    static func image(_ jpeg: Data) -> JSONValue {
+    public static func image(_ jpeg: Data) -> JSONValue {
         ["type": "image", "source": ["type": "base64", "media_type": "image/jpeg", "data": .string(jpeg.base64EncodedString())]]
     }
 

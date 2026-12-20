@@ -5,6 +5,7 @@ dist/
 .env
 *.p12
 *.key
-# Local research notes are not part of the project
+# Local notes, recordings and logs are not part of the project
 research_notes/
 reports/
+test-evidence/

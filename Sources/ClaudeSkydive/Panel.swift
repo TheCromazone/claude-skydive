@@ -203,6 +203,7 @@ struct PillView: View {
     private var prompt: String {
         if !model.hasAccount && model.guest == nil { return "Connect Claude in Settings to start" }
         if model.talk == .on, model.missedWords { return "Didn’t catch that. Say it again" }
+        if model.talk == .on, let p = model.voiceProblem { return p }
         if model.question != nil { return "Or say what to do instead" }
         if model.access != nil { return "Claude is waiting for you" }
         switch model.talk {

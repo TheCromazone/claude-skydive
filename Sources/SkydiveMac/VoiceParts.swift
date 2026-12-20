@@ -60,7 +60,18 @@ public final class AppleReader: SpeechReader, @unchecked Sendable {
     }
 }
 
-enum Sound {
+public enum Sound {
+    /// The bytes of a sound file: 16-bit mono.
+    public static func wav(_ samples: [Float], _ rate: Double) -> Data {
+        var d = Data()
+        func put<T: FixedWidthInteger>(_ v: T) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
+        d.append(contentsOf: Array("RIFF".utf8)); put(UInt32(36 + samples.count * 2)); d.append(contentsOf: Array("WAVEfmt ".utf8))
+        put(UInt32(16)); put(UInt16(1)); put(UInt16(1)); put(UInt32(rate)); put(UInt32(rate * 2)); put(UInt16(2)); put(UInt16(16))
+        d.append(contentsOf: Array("data".utf8)); put(UInt32(samples.count * 2))
+        for s in samples { put(Int16(max(-1, min(1, s)) * 32767)) }
+        return d
+    }
+
     /// One whole buffer into another format.
     static func convert(_ b: AVAudioPCMBuffer, to format: AVAudioFormat) -> AVAudioPCMBuffer? {
         if b.format == format { return b }
@@ -178,6 +189,16 @@ public final class AppleVoice: NSObject, SpeechMaker, AVSpeechSynthesizerDelegat
 
     public func prepare() async throws { _ = await make("Okay.", rate: VoiceLine.voiceRate) }  // the first sentence is slow otherwise
 
+    public func speak(_ text: String, rate: Double) -> AsyncStream<SpeechTrack.Clip> {
+        AsyncStream { out in
+            let t = Task {
+                if let clip = await make(text, rate: rate) { out.yield(clip) }
+                out.finish()
+            }
+            out.onTermination = { _ in t.cancel() }
+        }
+    }
+
     public func make(_ text: String, rate: Double) async -> SpeechTrack.Clip? {
         guard text.contains(where: { $0.isLetter || $0.isNumber }) else { return nil }
         let (id, pace) = lock.withLock { (voiceID, self.pace) }
@@ -203,6 +224,79 @@ public final class AppleVoice: NSObject, SpeechMaker, AVSpeechSynthesizerDelegat
     private func over(_ u: AVSpeechUtterance) { lock.withLock { jobs[ObjectIdentifier(u)] }?.finish() }
     public func speechSynthesizer(_ s: AVSpeechSynthesizer, didFinish u: AVSpeechUtterance) { over(u) }
     public func speechSynthesizer(_ s: AVSpeechSynthesizer, didCancel u: AVSpeechUtterance) { over(u) }
+}
+
+/// Claude's voice: ElevenLabs' if the person has set that up, and the Mac's own whenever it doesn't answer.
+public final class ClaudeVoice: SpeechMaker, @unchecked Sendable {
+    /// What the person chose at ElevenLabs.
+    public struct Cloud: Sendable, Equatable {
+        public var key: String, voice: String, pace: Double
+        public init(key: String, voice: String, pace: Double) { self.key = key; self.voice = voice; self.pace = pace }
+    }
+
+    public let mac = AppleVoice()
+    private let lock = NSLock()
+    private var cloud: Cloud?, service: ElevenLabs?
+    private var model = 0
+    /// After a failure the Mac's voice takes over at once, instead of making the person wait for another one.
+    private var restsUntil: ContinuousClock.Instant?
+    private var told: ElevenLabs.Problem?
+    private let connect: @Sendable (String) -> ElevenLabs
+    /// Called once for each new reason why the Mac's voice has to step in.
+    public var onProblem: (@Sendable (ElevenLabs.Problem) -> Void)?
+
+    public init(connect: @escaping @Sendable (String) -> ElevenLabs = { ElevenLabs(key: $0) }) { self.connect = connect }
+
+    public func choose(_ new: Cloud?) {
+        lock.withLock {
+            guard new != cloud else { return }
+            if new?.key != cloud?.key { service = new.map { connect($0.key) } }
+            (cloud, model, restsUntil, told) = (new, 0, nil, nil)
+        }
+    }
+
+    private var ready: (ElevenLabs, Cloud, String)? {
+        lock.withLock {
+            guard let service, let cloud, restsUntil.map({ $0 < .now }) ?? true else { return nil }
+            return (service, cloud, ElevenLabs.models[model])
+        }
+    }
+
+    public func prepare() async throws {
+        try await mac.prepare()
+        if let (service, _, _) = ready { Task { _ = try? await service.voices() } }  // opens the connection, so the first sentence is quicker
+    }
+
+    public func speak(_ text: String, rate: Double) -> AsyncStream<SpeechTrack.Clip> {
+        AsyncStream { out in
+            let t = Task {
+                var rest = text
+                while !rest.isEmpty, let (service, cloud, model) = ready, rate == ElevenLabs.rate {
+                    do {
+                        for try await clip in service.say(rest, voice: cloud.voice, model: model, pace: cloud.pace) {
+                            rest = String(rest.dropFirst(clip.text.count).drop { $0.isWhitespace })
+                            out.yield(clip)
+                        }
+                        rest = ""
+                    } catch let p as ElevenLabs.Problem { failed(p, model) } catch { return out.finish() }
+                }
+                // The Mac's own voice says whatever is left.
+                if !Task.isCancelled, let clip = await mac.make(rest, rate: rate) { out.yield(clip) }
+                out.finish()
+            }
+            out.onTermination = { _ in t.cancel() }
+        }
+    }
+
+    private func failed(_ p: ElevenLabs.Problem, _ used: String) {
+        let isNew = lock.withLock { () -> Bool in
+            if p == .model, ElevenLabs.models[model] == used, model + 1 < ElevenLabs.models.count { model += 1; return false }
+            restsUntil = .now + (p.isLasting ? .seconds(86_400) : .seconds(60))
+            defer { told = p }
+            return told != p
+        }
+        if isNew { onProblem?(p) }
+    }
 }
 
 /// The Mac's microphone and loudspeaker, with the system's echo cancelling between them: what Claude says is taken

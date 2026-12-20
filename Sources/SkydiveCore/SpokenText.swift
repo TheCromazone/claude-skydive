@@ -92,7 +92,11 @@ public final class SpeechTrack: @unchecked Sendable {
         public var samples: [Float]
         /// Where each word ends: by this sample, this many characters have been said.
         public var marks: [Mark]
-        public init(text: String, samples: [Float], marks: [Mark] = []) { self.text = text; self.samples = samples; self.marks = marks }
+        /// The sentence goes on in the next clip, so there is no breath after this one.
+        public var goesOn = false
+        public init(text: String, samples: [Float], marks: [Mark] = [], goesOn: Bool = false) {
+            self.text = text; self.samples = samples; self.marks = marks; self.goesOn = goesOn
+        }
     }
     public struct Mark: Sendable, Equatable {
         public var sample: Int, characters: Int
@@ -130,7 +134,8 @@ public final class SpeechTrack: @unchecked Sendable {
 
     public func add(_ clip: Clip) {
         var c = clip
-        c.samples += [Float](repeating: 0, count: Int(Self.breath * rate))
+        if !c.goesOn { c.samples += [Float](repeating: 0, count: Int(Self.breath * rate)) }
+        guard !c.samples.isEmpty else { return }
         lock.withLock {
             if cutting { (clips, position, cutting, held, gain) = ([], 0, false, false, 0) }
             if clips.isEmpty { (gain, easingIn) = (min(gain, 0.2), true) }

@@ -33,6 +33,7 @@ final class LocalHTTP: @unchecked Sendable {
                     if r <= 0 { break }
                     data.append(contentsOf: buf[0..<r])
                     let text = String(decoding: data, as: UTF8.self)
+                    if text.hasPrefix("GET"), text.hasSuffix("\r\n\r\n") { break }
                     if let h = text.range(of: "\r\n\r\n"), let l = text.range(of: "content-length: ", options: .caseInsensitive),
                        let length = Int(text[l.upperBound...].prefix { $0.isNumber }), text[h.upperBound...].utf8.count >= length { break }
                 }
@@ -674,17 +675,40 @@ func built(_ name: String) -> URL { Bundle(for: Counter.self).bundleURL.deleting
     @Test func waitsForAReactionButNotForASpinner() {
         var m = motion()
         for ms in stride(from: 0, to: 2000, by: 33) { m.note([3], at: at(ms)) }  // a spinner, all along
-        #expect(m.lastReaction(since: at(1000)) == nil)
-        #expect(m.lastReaction(since: nil) != nil)  // without an action there is nothing to compare with
+        #expect(m.isSettled(since: at(1000), waited: .zero, at: at(2000)))
+        #expect(!m.isSettled(since: nil, waited: .zero, at: at(2000)))  // without an action there is nothing to compare with
         m.note([12], at: at(1100))
-        #expect(m.lastReaction(since: at(1000)) == at(1100))
+        #expect(!m.isSettled(since: at(1000), waited: .zero, at: at(1200)) && m.isSettled(since: at(1000), waited: .zero, at: at(1220)))
         #expect(m.area(since: at(1000), after: at(1050)) == CGRect(x: 64, y: 32, width: 32, height: 32))
+    }
+    /// 40 x 30 parts, like a real picture. 60 of them are a twentieth.
+    func screen() -> Motion { var m = Motion(); m.reset(width: 1280, height: 960); return m }
+    @Test func somethingSmallThatNeverRestsIsNotWaitedForLong() {
+        var m = screen()
+        for ms in stride(from: 0, to: 1000, by: 33) { m.note(Array(100..<132), at: at(ms)) }  // a new spinner, started by the action
+        #expect(!m.isSettled(since: start, waited: .milliseconds(200), at: at(990)))
+        #expect(m.isSettled(since: start, waited: .milliseconds(300), at: at(990)))
+        // A page that is still loading is.
+        m.note(Array(200..<400), at: at(980))
+        #expect(!m.isSettled(since: start, waited: .milliseconds(800), at: at(990)))
+        #expect(m.isSettled(since: start, waited: .milliseconds(80), at: at(1200)))
+    }
+    @Test func aWaitIsOverOnceMuchHasChangedAndRested() {
+        var m = screen()
+        #expect(!m.hasArrived(since: start, at: at(1500)))  // nothing has happened yet
+        m.note(Array(0..<30), at: at(100))
+        #expect(!m.hasArrived(since: start, at: at(1500)))  // a button that lit up is not the page
+        m.note(Array(0..<500), at: at(800))
+        #expect(!m.hasArrived(since: start, at: at(1200)))
+        for ms in stride(from: 800, to: 1600, by: 33) { m.note([700, 701], at: at(ms)) }  // and an advert that blinks
+        #expect(m.hasArrived(since: start, at: at(1600)))
+        #expect(!m.hasArrived(since: at(900), at: at(1600)))  // it came before the wait began
     }
     @Test func aScrollStartedByTheActionCounts() {
         var m = motion()
         m.note([5], at: at(0))  // changed earlier, then rested
         for ms in stride(from: 1010, to: 3000, by: 33) { m.note([5], at: at(ms)) }
-        #expect(m.lastReaction(since: at(1000)).map { $0 > at(2900) } == true)
+        #expect(!m.isSettled(since: at(1000), waited: .zero, at: at(3000)))
     }
 }
 

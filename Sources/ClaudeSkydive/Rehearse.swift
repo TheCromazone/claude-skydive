@@ -181,7 +181,7 @@ import SkydiveMac
         }
         let only = ProcessInfo.processInfo.environment["SKYDIVE_ONLY"]?.components(separatedBy: ",")
         func wanted(_ ids: String...) -> Bool { only.map { o in ids.contains { o.contains($0) } } ?? true }
-        func keep(_ s: Scene, _ name: String) { try? Self.wav(s.room.recording, VoiceLine.rate).write(to: folder.appendingPathComponent(name + ".wav")) }
+        func keep(_ s: Scene, _ name: String) { try? Sound.wav(s.room.recording, VoiceLine.rate).write(to: folder.appendingPathComponent(name + ".wav")) }
         func f(_ x: Double?) -> String { x.map { String(format: "%.2f s", $0) } ?? "never" }
         let chat: @Sendable (String, Int) -> [ScriptedClaude.Part] = { _, _ in [.words("Paris. Anything else you want to know?")] }
 
@@ -507,16 +507,5 @@ import SkydiveMac
         print("\n\(results.count - failed.count) of \(results.count) passed." + (failed.isEmpty ? "" : " Failed: " + failed.map(\.id).joined(separator: ", ")))
         let table = results.map { "| \($0.id) | \($0.what) | \($0.measured.replacingOccurrences(of: "|", with: "/")) | \($0.passed ? "pass" : "FAIL") |" }.joined(separator: "\n")
         try? ("| id | check | measured | result |\n|---|---|---|---|\n" + table + "\n").write(to: folder.appendingPathComponent("results.md"), atomically: true, encoding: .utf8)
-    }
-
-    /// 16-bit mono.
-    static func wav(_ samples: [Float], _ rate: Double) -> Data {
-        var d = Data()
-        func put<T: FixedWidthInteger>(_ v: T) { withUnsafeBytes(of: v.littleEndian) { d.append(contentsOf: $0) } }
-        d.append(contentsOf: Array("RIFF".utf8)); put(UInt32(36 + samples.count * 2)); d.append(contentsOf: Array("WAVEfmt ".utf8))
-        put(UInt32(16)); put(UInt16(1)); put(UInt16(1)); put(UInt32(rate)); put(UInt32(rate * 2)); put(UInt16(2)); put(UInt16(16))
-        d.append(contentsOf: Array("data".utf8)); put(UInt32(samples.count * 2))
-        for s in samples { put(Int16(max(-1, min(1, s)) * 32767)) }
-        return d
     }
 }

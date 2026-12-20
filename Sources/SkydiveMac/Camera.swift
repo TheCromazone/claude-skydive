@@ -117,18 +117,26 @@ public final class Camera: NSObject, SCStreamOutput, SCStreamDelegate, @unchecke
     /// Call before each action. What is already moving by then is not a reaction to it.
     public func actionStarts() { write { if $0.actedAt == nil { $0.actedAt = .now } } }
 
-    /// The newest picture. `settled` waits until nothing has changed for a moment, up to a limit, so
+    /// Whether the screen has changed for good since `start`, so that waiting longer would only cost time.
+    public func hasArrived(since start: ContinuousClock.Instant) -> Bool { read { $0.motion.hasArrived(since: start, at: .now) } }
+
+    /// How long a picture may wait for the screen to settle. The second is for when the person is waiting for an answer.
+    static let patience = Duration.milliseconds(900), hurry = Duration.milliseconds(250)
+
+    /// The newest picture. `settled` waits until the screen has stopped changing, up to a limit, so
     /// video or a spinner cannot hold things up.
-    public func picture(settled: Bool) async throws -> (Data, DisplayMapper) {
-        let began = ContinuousClock.now
+    public func picture(settled: Bool, hurry: Bool = false) async throws -> (Data, DisplayMapper) {
+        let began = ContinuousClock.now, limit = hurry ? Self.hurry : Self.patience
         if settled {
             try await Task.sleep(for: .milliseconds(70))  // time for the app to start reacting
             let acted = read { $0.actedAt }
-            while ContinuousClock.now - began < .milliseconds(900),
-                  ContinuousClock.now - read({ max($0.startedAt, $0.motion.lastReaction(since: acted) ?? $0.startedAt) }) < .milliseconds(110) {
+            while ContinuousClock.now - began < limit, !read({ s in
+                let now = ContinuousClock.now
+                return now - s.startedAt >= .milliseconds(110) && s.motion.isSettled(since: acted, waited: now - began, at: now)
+            }) {
                 try await Task.sleep(for: .milliseconds(15))
             }
-            if ContinuousClock.now - began >= .milliseconds(900) {
+            if !hurry, ContinuousClock.now - began >= limit {
                 let r = read { $0.motion.area(since: acted, after: .now - .milliseconds(110)) }
                 log.notice("screen kept changing, last at \(r.isNull ? "unknown" : "\(Int(r.minX)),\(Int(r.minY)) \(Int(r.width))x\(Int(r.height))", privacy: .public)")
             }
